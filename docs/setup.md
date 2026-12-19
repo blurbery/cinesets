@@ -197,6 +197,10 @@ What changed is on the [Releases](https://github.com/blurbery/cinesets/releases)
   doesn't change it. To use the published image, replace its `build: .` and `image: cinesets:local` lines with
   `image: ghcr.io/blurbery/cinesets:1` (and drop `pull_policy: never` from `cinesets-web`), then
   `docker compose pull && docker compose up -d`. You can also drop `container_name`.
+- **Jobs with only `every_hours`** now need an explicit scope in `config.yml`. To update every picked collection,
+  use `{every_hours: 168, all: true}` with your preferred interval. To limit a job, use `group`, `only` or both
+  with comma-separated names. The scheduler checks every job before starting. If a setting is misspelled or a
+  filter is empty, correct the job and restart the scheduler.
 - **A schedule in `/etc/cron.d` that runs as root**, from an older `deploy/cron.example`, now stops with a note in
   `logs/` when the folder belongs to another user. Put that user in place of `root` in the file, and give them back
   anything root made there: `sudo chown -R <user> /opt/cinesets`. The installer warns about both.

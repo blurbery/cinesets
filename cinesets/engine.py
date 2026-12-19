@@ -261,7 +261,10 @@ class Engine:
             grid = mosaic.Grid(self, ids, index, st, style)  # its tiles, from the index: nothing is downloaded yet
             parts.append(grid.part())
         design = json.dumps(parts)
-        if os.path.exists(out) and st.get("design") == design and not (random_art and self.reshuffle):
+        # A plain poster can gain artwork after a library refresh even when its design hasn't changed.
+        gained_art = (not st.get("backdrop_item") and not (grid and grid.tiles)
+                      and any(index["items"].get(i, {}).get("b") for i in ids))
+        if os.path.exists(out) and st.get("design") == design and not gained_art and not (random_art and self.reshuffle):
             used.add(st.get("backdrop_item"))
             return out
         if grid:  # a mosaic: the grid of posters is the artwork, drawn on like any other
@@ -426,10 +429,8 @@ class Engine:
     def made_by_us(self, cid, sent, user_id):
         """Whether a collection holds nothing but titles CineSets asked for when it made one (or nothing at all:
         Jellyfin 12 can drop them), so isn't someone's own that happens to have the same name."""
-        try:
-            return self.srv.members(cid, user_id) <= set(sent or ())
-        except (requests.RequestException, ServerError):
-            return False
+        # A failed read leaves ownership undecided. Let the run stop on a timeout and keep the pending record.
+        return self.srv.members(cid, user_id) <= set(sent or ())
 
     def claim(self, coll, st, state, live, user_id):
         """Take on a collection an earlier run asked for, if exactly one could be it and it holds only what that run
@@ -458,17 +459,25 @@ class Engine:
             return
         try:
             fresh = self.collections_by_id()
+            new = [c for c, n in fresh.items() if n == name and c not in live]
+            verified = len(new) == 1 and self.made_by_us(new[0], st["pending"].get("first"), user_id)
         except (requests.RequestException, ServerError):
-            return
-        new = [c for c, n in fresh.items() if n == name and c not in live]
-        if len(new) == 1 and self.made_by_us(new[0], st["pending"].get("first"), user_id):
+            return  # keep the pending record and let the caller report the original create error
+        if verified:
             st["id"], st["name"] = new[0], name
             st.pop("pending", None)
             live[new[0]] = name
             save_json(self.state_file, state)
             print(f"   recovered {name!r} after a failed create; finishing it next run")
 
-    def apply_collection(self, coll, ids, poster, state, live, user_id):
+    @staticmethod
+    def minimum(coll, min_items):
+        need = coll.get("min", min_items)
+        if not coll.get("titles"):
+            need = min(need, coll["limit"])  # a collection capped at 5 titles can never reach 8
+        return need
+
+    def apply_collection(self, coll, ids, poster, state, live, user_id, min_items):
         """Make or update one collection. `live` is every collection on the server (id -> name), kept up to date as the
         run makes and renames them. `poster` is None when it couldn't be drawn: the titles are still updated."""
         name, key, st, slowest = coll["name"], coll["key"], state.setdefault(coll["key"], {}), 0.0
@@ -479,14 +488,21 @@ class Engine:
             st.pop("id")
         if st.get("id") and not self.owned_name_ok(st, live[st["id"]], coll):
             raise RuntimeError(self.renamed(key, st["id"], live[st["id"]]))
-        if not st.get("id") and st.get("pending"):
-            self.claim(coll, st, state, live, user_id)
-        cid, created, added = st.get("id"), False, 0
+        if not st.get("id"):
+            # A replacement can be claimed after a timeout. Only the old server object had these writes.
+            for field in ("poster", "meta", "count", "updated"):
+                st.pop(field, None)
+            if st.get("pending"):
+                self.claim(coll, st, state, live, user_id)
+        cid, created = st.get("id"), False
+        need = max(1, self.minimum(coll, min_items))  # never empty a collection, even with --min 0
         if not cid:
             self.check_name_free(coll, live)
-            first = self.existing_ids(ids[:40])
-            if not first:
-                raise RuntimeError("none of its titles are on the server any more")
+            ids = self.existing_ids(ids)
+            if len(ids) < need:
+                print(f"   {key}: only {len(ids)} of {need} matches still on the server, so it is not made")
+                return None
+            first = ids[:40]
             st["pending"] = {"name": create_as, "not": sorted(c for c, n in live.items() if n == create_as),
                              "at": int(time.time()), "first": list(first)}
             save_json(self.state_file, state)
@@ -495,11 +511,10 @@ class Engine:
             except (requests.RequestException, ServerError) as e:
                 self.after_failed_create(st, state, live, e, user_id)
                 raise
-            created, added = True, len(first)
+            created = True
             owner = next((k for k, v in state.items() if k != key and v.get("id") == cid), None)
             # Emby hands back the collection already called that, which may be one made since this run listed them
-            theirs = cid in live or not self.made_by_us(cid, first, user_id)
-            if owner or theirs:
+            if owner or cid in live or not self.made_by_us(cid, first, user_id):
                 st.pop("pending", None)
                 save_json(self.state_file, state)
                 raise RuntimeError(f"the server returned collection {cid}, which CineSets does not own "
@@ -512,10 +527,28 @@ class Engine:
         # read back what the collection holds, even a new one: Jellyfin 12 can drop the titles it was created with
         self.srv.prepare(cid, coll)
         current = self.srv.members(cid, user_id)
-        add = self.existing_ids([i for i in ids if i not in current])
-        remove = current - set(ids)
+        wanted = set(ids)
+        add = [i for i in ids if i not in current]
+        if not created:
+            add = self.existing_ids(add)
+            available = len(current & wanted) + len(add)
+            if available < need:
+                st["count"] = len(current)
+                save_json(self.state_file, state)
+                print(f"   {key}: only {available} of {need} matches still on the server, keeping its titles")
+                return None
+        before = current if not created else set()
+        remove = current - wanted
         if add:
             slowest = max(slowest, self.srv.add_items(cid, add))
+            # Some servers skip missing titles without failing the write. Verify replacements before removing any.
+            current = self.srv.members(cid, user_id)
+            remove &= current
+        if len(current & wanted) < need:
+            st["count"] = len(current)
+            save_json(self.state_file, state)
+            raise RuntimeError(f"the server kept fewer than {need} matching titles, so none were removed")
+        added = len((current & wanted) - before)
         if remove:
             slowest = max(slowest, self.srv.remove_items(cid, remove))
 
@@ -545,13 +578,13 @@ class Engine:
             st["meta"] = meta
             live[cid] = name
         st["name"] = name
-        st["count"], st["updated"] = len(ids), int(time.time())
+        st["count"], st["updated"] = len(current - remove), int(time.time())
         save_json(self.state_file, state)
         if problem:
             print(f"   {key}: its titles and details are up to date, but the poster upload failed; it is tried again "
                   "next run")
             raise problem
-        return created, added + len(add), len(remove), slowest
+        return created, added, len(remove), slowest
 
     def existing_ids(self, ids):
         """Drop ids the server no longer has (the index can be up to a day old), keeping order."""
@@ -741,9 +774,7 @@ class Engine:
                 continue
             top = ", ".join(index["items"][i]["n"] or "?" for i in ids[:4])  # a title can come without a name
             print(f"{coll['key']:<28} list {wanted:>4}  in library {matched:>4}  using {len(ids):>4}  | {top}")
-            need = coll.get("min", min_items)
-            if not coll.get("titles"):
-                need = min(need, coll["limit"])  # a collection capped at 5 titles is not skipped for having fewer than 8
+            need = self.minimum(coll, min_items)
             # even with --min 0: an empty collection is never made, and one CineSets made is never emptied
             if len(ids) < need or not ids:
                 why = f"below its minimum ({len(ids)} of {need} matches)" if len(ids) < need else "no matches"
@@ -786,7 +817,11 @@ class Engine:
                     if (state.get(key) or {}).get("id") in live:
                         self._delete([key], {key: coll}, state, live, ", as it is out of season")
                     continue
-                created, added, removed, slowest = self.apply_collection(coll, ids, drawn.get(key), state, live, user_id)
+                applied = self.apply_collection(coll, ids, drawn.get(key), state, live, user_id, min_items)
+                if applied is None:
+                    result.below += 1
+                    continue
+                created, added, removed, slowest = applied
             except Exception as e:
                 gone = isinstance(e, requests.RequestException)
                 print(f"!! {key}: {'the server did not answer (' + type(e).__name__ + ')' if gone else e}")

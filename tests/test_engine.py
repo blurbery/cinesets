@@ -109,6 +109,51 @@ def test_skips_titles_the_server_no_longer_has(make_cfg):
     eng.run("apply", catalog.load(cfg), 8)
     (coll,) = srv.collections.values()
     assert "m3" not in coll["members"]
+    assert state(cfg)["m-bttf"]["count"] == 2
+
+
+@pytest.mark.parametrize("kind", ["emby", "jellyfin"])
+@pytest.mark.parametrize("minimum, remaining", [(0, []), (2, ["m1"])])
+def test_stale_matches_do_not_replace_a_collection_below_its_minimum(make_cfg, kind, minimum, remaining):
+    cfg, srv, eng = setup_run(make_cfg, kind)
+    colls = catalog.load(cfg)
+    colls[0].pop("min")
+    eng.run("apply", colls, minimum)
+    (coll,) = srv.collections.values()
+    srv.add_item("old", "Old")
+    coll["members"] = ["old"]
+    for iid in ("m1", "m2", "m3"):
+        if iid not in remaining:
+            del srv.items[iid]
+    srv.calls.clear()
+    assert eng.run("apply", colls, minimum).below == 1
+    assert not srv.writes() and coll["members"] == ["old"]
+    assert state(cfg)["m-bttf"]["count"] == 1
+
+
+def test_missing_titles_prevent_creation_below_minimum(make_cfg):
+    cfg, srv, eng = setup_run(make_cfg)
+    del srv.items["m2"], srv.items["m3"]
+    assert eng.run("apply", catalog.load(cfg), 8).below == 1
+    assert not srv.collections
+
+
+def test_server_skipping_additions_does_not_remove_old_titles(make_cfg, monkeypatch):
+    cfg, srv, eng = setup_run(make_cfg)
+    colls = catalog.load(cfg)
+    eng.run("apply", colls, 8)
+    (coll,) = srv.collections.values()
+    srv.add_item("old", "Old")
+    coll["members"] = ["old"]
+    add = srv.add_items
+    monkeypatch.setattr(srv, "add_items", lambda cid, ids: add(cid, ids[:1]))
+    assert eng.run("apply", colls, 8).failed == 1
+    assert coll["members"] == ["old", "m1"]
+    assert state(cfg)["m-bttf"]["count"] == 2
+    # The next run can finish once enough replacements have actually arrived.
+    assert eng.run("apply", colls, 8).updated == 1
+    assert coll["members"] == ["m1", "m2"]
+    assert state(cfg)["m-bttf"]["count"] == 2
 
 
 def test_broken_backdrop_is_not_kept_and_poster_still_made(make_cfg):

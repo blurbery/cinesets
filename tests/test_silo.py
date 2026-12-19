@@ -607,3 +607,16 @@ def test_a_page_silo_sends_twice_is_read_once(silo_run, capsys):
     srv.get = get
     assert srv.pages("/admin/collections") == [{"id": 1}, {"id": 2}]   # the first page, then the repeat, then stop
     assert len(pages) == 2 and "same page" in capsys.readouterr().out
+
+
+def test_missing_replacement_in_silo_keeps_old_member(silo_run):
+    cfg, srv, eng = silo_run()
+    colls = catalog.load(cfg)
+    eng.run("apply", colls, 2)
+    drama = by_slug(silo_run.fake, "cinesets-s-drama")
+    # One show disappears from Silo after indexing, and another leaves the upstream list.
+    del silo_run.fake.items["series-tmdb-95396"], drama["items"]["series-tmdb-95396"]
+    silo_run.rows.pop(0)
+    assert eng.run("apply", colls, 2).failed == 1
+    assert set(drama["items"]) == {"series-tvdb-305288", "series-tvdb-121361"}
+    assert load_json(eng.state_file, {})["s-drama"]["count"] == 2

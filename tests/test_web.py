@@ -521,6 +521,29 @@ def test_lists_can_be_added_to_existing_collections_but_not_franchises(lists_sit
     assert call("/api/lists/remove", {"key": "m-bttf"})[0] == 400                               # built in
 
 
+@pytest.mark.parametrize("order", ["text-first", "list-first", "legacy"])
+def test_builtin_text_and_added_lists_survive_independent_edits(lists_site, order):
+    call, cfg, srv, app, asked = lists_site
+    with open(cfg.path("collections_file"), "w") as f:
+        f.write("collections:\n  - {key: m-a, group: genres, type: movie, title: A, lists: [x/one]}\n")
+    text = {"key": "m-a", "title": "New"}
+    if order == "legacy":
+        with open(cfg.path("custom_collections"), "w") as f:
+            f.write("collections:\n  - {key: m-a, title: New, lists: [x/two]}\n")
+    else:
+        if order == "text-first":
+            assert call("/api/text", text)[0] == 200
+        assert call("/api/lists/add", {"key": "m-a", "lists": ["x/two"]})[0] == 200
+        if order == "list-first":
+            assert call("/api/text", text)[0] == 200
+    coll, = catalog.load(cfg)
+    assert coll["title"] == "New" and coll["lists"] == ["x/one", "x/two"]
+    assert call("/api/lists/remove", {"key": "m-a", "list": "x/two"})[0] == 200
+    assert call("/api/lists/remove", {"key": "m-a"})[0] == 400
+    coll, = catalog.load(cfg)
+    assert coll["title"] == "New" and coll["lists"] == ["x/one"]
+
+
 def test_added_lists_extend_a_built_in_collection(make_cfg):
     cfg = make_cfg(collections_yml="collections:\n  - {key: m-a, group: genres, type: movie, title: A, lists: [x/one]}\n"
                                    "  - {key: m-f, group: universes, type: movie, title: F, titles: [[F, 2000]]}\n")

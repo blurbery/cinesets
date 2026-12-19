@@ -141,7 +141,14 @@ def read_custom(cfg):
         doc = yaml.safe_load(f) or {}
     if not isinstance(doc, dict) or not isinstance(doc.get("collections") or [], list):
         raise SystemExit(f"{path}: expected `collections:` with a list of entries")
-    return {"sections": dict(doc.get("sections") or {}), "collections": list(doc.get("collections") or [])}
+    entries = list(doc.get("collections") or [])
+    # Older dashboards saved "lists" when adding to a built-in collection after editing its text.
+    # Recover only that shape. A custom collection has its own group and type.
+    for entry in entries:
+        if (isinstance(entry, dict) and {"key", "lists"} < set(entry) <= {"key", "lists", *TEXT}
+                and isinstance(entry["lists"], list)):
+            entry["add_lists"] = entry.pop("lists")
+    return {"sections": dict(doc.get("sections") or {}), "collections": entries}
 
 
 TEXT = ("label", "title", "subtitle")  # words on a poster that can be changed for one collection

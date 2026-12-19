@@ -139,6 +139,7 @@ write_pause: 1.0
 slow_write_limit: 30
 
 # Used by `cinesets schedule` (the Docker image). Cron users can ignore this.
+# Each job needs only, group or both, or all: true to update every picked collection.
 schedule:
   - {every_hours: 6, only: "m-trending,s-trending"}
   - {every_hours: 24, group: "seasonal,charts"}
