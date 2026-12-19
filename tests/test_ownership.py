@@ -8,6 +8,7 @@ import os
 import time
 
 import pytest
+import requests
 
 from cinesets import catalog, cli
 from cinesets.engine import Engine
@@ -268,3 +269,46 @@ def test_remove_lists_the_names_before_asking(make_cfg, monkeypatch, capsys):
     cli_run(monkeypatch, cfg, srv, "remove", "--group", " universes , kids")
     out = capsys.readouterr().out
     assert out.index(NAME) < out.index("Type yes") and "Nothing deleted." in out and len(srv.collections) == 1
+
+
+@pytest.mark.parametrize("create_timeout", [False, True])
+def test_membership_timeout_leaves_ownership_pending_until_verified(make_cfg, monkeypatch, create_timeout):
+    cfg, srv, eng = setup_run(make_cfg)
+    colls = catalog.load(cfg)
+    srv.timeout_on_create = create_timeout
+
+    def unavailable(*args):
+        raise requests.Timeout()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(eng.srv, "members", unavailable)
+        for _ in range(2):  # initial verification and a later attempt to claim it
+            assert eng.run("apply", colls, 8).stopped
+            record = state(cfg)["m-bttf"]
+            assert "id" not in record and record["pending"]["name"] == NAME
+            assert len(creates(srv)) == 1
+            assert not next(iter(srv.collections.values()))["meta"]
+
+    srv.timeout_on_create = False
+    assert eng.run("apply", colls, 8).ok
+    cid = state(cfg)["m-bttf"]["id"]
+    assert len(creates(srv)) == 1 and srv.collections[cid]["image"] and srv.collections[cid]["meta"]
+
+
+def test_recovered_replacement_gets_its_own_details_and_poster(make_cfg):
+    cfg, srv, eng = setup_run(make_cfg)
+    colls = catalog.load(cfg)
+    assert eng.run("apply", colls, 8).ok
+    old = state(cfg)["m-bttf"]
+    del srv.collections[old["id"]]
+    srv.timeout_on_create = True
+    assert eng.run("apply", colls, 8).stopped
+    replacement = state(cfg)["m-bttf"]
+    assert replacement["id"] != old["id"] and replacement["design"] == old["design"]
+    assert not {"meta", "poster", "count", "updated"}.intersection(replacement)
+    srv.timeout_on_create = False
+    assert eng.run("apply", colls, 8).ok
+    new = srv.collections[replacement["id"]]
+    assert new["image"] and new["meta"]
+    srv.calls.clear()
+    assert eng.run("apply", colls, 8).ok and not srv.writes()

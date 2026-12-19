@@ -123,9 +123,20 @@ def schedule(cfg, engine, path=None):
     for job in jobs:
         if not isinstance(job, dict) or float(job.get("every_hours", 0)) <= 0:
             raise SystemExit(f"schedule: every job needs every_hours greater than 0: {job}")
-        if set(job) - JOB_KEYS:
-            print(f"Note: schedule: CineSets doesn't know {', '.join(sorted(map(str, set(job) - JOB_KEYS)))} in {job}, "
-                  "so it is ignored (a job takes every_hours, and only, group or all)")
+        unknown = set(job) - JOB_KEYS
+        if unknown:
+            raise SystemExit(f"schedule: unknown job settings {', '.join(sorted(map(str, unknown)))} in {job}. "
+                             "Use every_hours and only, group or all.")
+        filters = {"only", "group"}.intersection(job)
+        for field in filters:
+            value = job[field]
+            if not isinstance(value, str) or not any(s.strip() for s in value.split(",")):
+                raise SystemExit(f"schedule: {field} needs a comma-separated string of names: {job}")
+        if filters and job.get("all", False) is not False:
+            raise SystemExit(f"schedule: remove all when using only or group: {job}")
+        if not filters and job.get("all") is not True:
+            raise SystemExit(f"schedule: use only or group to limit the job, or add all: true to update every "
+                             f"picked collection: {job}")
     last = load_json(os.path.join(cfg.path("data_dir"), "schedule.json"), {})
     last = last if isinstance(last, dict) else {}
     flags = {"busy": False, "stop": False}

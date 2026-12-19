@@ -153,13 +153,24 @@ def test_docker_stop_stops_the_scheduler_cleanly(tmp_path):
     assert proc.returncode == 0 and "Scheduler stopped." in out and "---" not in out
 
 
-def test_an_unknown_job_setting_is_noted(make_cfg, monkeypatch, capsys):
+@pytest.mark.parametrize("scope, message", [
+    ({"grop": "charts"}, "grop"), ({}, "all: true"), ({"all": False}, "all: true"),
+    ({"all": "false"}, "all: true"), ({"group": None}, "group"), ({"only": ", "}, "only"),
+    ({"all": True, "group": "charts"}, "remove all"), ({"only": ["m-one"]}, "only"),
+])
+def test_invalid_scope_stops_before_any_job_runs(make_cfg, monkeypatch, scope, message):
     cfg, srv, run = scheduler(make_cfg, monkeypatch)
-    cfg["schedule"] = [{"every_hours": 168, "grop": "charts"}]
-    save_json(os.path.join(cfg.path("data_dir"), "schedule.json"),
-              {cli.job_name(cfg["schedule"][0]): {"at": time.time(), "ok": True}})
+    cfg["schedule"] = [WEEKLY, {"every_hours": 6, **scope}]
+    with pytest.raises(SystemExit, match=message):
+        run()
+    assert not srv.calls
+
+
+def test_combined_filters_still_limit_a_job(make_cfg, monkeypatch):
+    cfg, srv, run = scheduler(make_cfg, monkeypatch)
+    cfg["schedule"] = [{"every_hours": 6, "group": "universes", "only": "m-one"}]
     run()
-    assert "doesn't know grop" in capsys.readouterr().out
+    assert [c["members"] for c in srv.collections.values()] == [["m1"]]
 
 
 # ---------------------------------------------------------------- settings files that don't load

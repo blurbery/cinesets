@@ -291,7 +291,14 @@ class Dashboard:
         if times != self.loaded[0]:
             self.cfg = config.load(self.cfg_path)
             self.engine.cfg, self.engine.style = self.cfg, self.cfg["posters"]
-            self.loaded = (times, {c["key"]: c for c in catalog.load(self.cfg)})
+            catalogue = {c["key"]: c for c in catalog.load(self.cfg)}
+            # A changed limit or list affects both the candidates and any previews picked from them.
+            for key, before in (self.loaded[1] or {}).items():
+                if before != catalogue.get(key):
+                    self.ids.pop(key, None)
+                    self.provisional.pop(key, None)
+                    self.provisional_tiles.pop(key, None)
+            self.loaded = (times, catalogue)
         return self.cfg
 
     def catalogue(self):
@@ -563,6 +570,9 @@ class Dashboard:
             if action == "auto":
                 if st.get("artwork") == "chosen":
                     st.pop("artwork")
+                    # Choosing an item replaces the cached pick even before a run draws it.
+                    st.pop("backdrop_item", None)
+                    st.pop("design", None)
                 if st.pop("tiles_chosen", None):
                     st.pop("tiles", None)
                 self.provisional.pop(coll["key"], None)
@@ -851,12 +861,11 @@ class Dashboard:
                 if not slugs:
                     raise Problem("That collection already uses those lists")
                 own = next((c for c in custom["collections"] if c.get("key") == coll["key"]), None)
-                if own and "add_lists" in own:
-                    own["add_lists"] += slugs
-                elif own:
-                    own["lists"] = list(own.get("lists") or []) + slugs
-                else:
-                    custom["collections"].append({"key": coll["key"], "add_lists": slugs})
+                if own is None:
+                    own = {"key": coll["key"]}
+                    custom["collections"].append(own)
+                field = "lists" if coll.get("custom") else "add_lists"
+                own[field] = list(own.get(field) or []) + slugs
                 self.write_custom(custom)
                 self.ids.pop(coll["key"], None)
                 return {"key": coll["key"], "lists": coll["lists"] + slugs}
@@ -904,7 +913,9 @@ class Dashboard:
             own = next((c for c in custom["collections"] if c.get("key") == key), None)
             if not own:
                 raise Problem("Only collections and lists you added can be removed here", 400)
-            if slug is None and "add_lists" not in own:
+            if slug is None:
+                if not self.catalogue().get(key, {}).get("custom"):
+                    raise Problem("Only collections you added can be removed here", 400)
                 custom["collections"].remove(own)
                 note = ("Removed. If CineSets already made it on your server, it stays there until you delete it "
                         "(./run.sh remove --unpicked).")
@@ -916,7 +927,9 @@ class Dashboard:
                 if field == "lists" and not own[field]:
                     raise Problem("A collection needs at least one list; remove the collection instead")
                 if field == "add_lists" and not own[field]:
-                    custom["collections"].remove(own)
+                    del own[field]
+                    if set(own) == {"key"}:
+                        custom["collections"].remove(own)
                 note = "Removed the list."
             self.write_custom(custom)
             self.ids.pop(key, None)
