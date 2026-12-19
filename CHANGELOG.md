@@ -1,5 +1,73 @@
 # Changelog
 
+## [2.0.0](https://github.com/blurbery/cinesets/compare/v1.6.0...v2.0.0) (2026-12-19)
+
+
+### ⚠ BREAKING CHANGES
+
+* **scheduler:** require all, only or group for scheduled jobs
+
+### Features
+
+* **collections:** an optional TMDB key keeps franchises up to date by themselves ([5c0b802](https://github.com/blurbery/cinesets/commit/5c0b802bf8af0dcff9ecdc8bef736b865f30fefc))
+* **collections:** franchise lists follow TMDB's collections, checked every week ([e8443c0](https://github.com/blurbery/cinesets/commit/e8443c057e2340bd72c261d2849c1ab337c71346))
+
+
+### Bug fixes
+
+* a failed create can no longer claim, change and later delete a collection you made with the same name ([512fb5e](https://github.com/blurbery/cinesets/commit/512fb5e75dd6cd760deca2fd50ee0ba28db08a20))
+* **cli:** --all can't be mixed with --only, --group or --unpicked ([512fb5e](https://github.com/blurbery/cinesets/commit/512fb5e75dd6cd760deca2fd50ee0ba28db08a20))
+* **collections:** Terrifier and Kill Bill: The Whole Bloody Affair are found by their TMDB ids ([e8443c0](https://github.com/blurbery/cinesets/commit/e8443c057e2340bd72c261d2849c1ab337c71346))
+* **lists:** look-alike list names no longer share a saved copy, and an empty answer keeps the saved one ([512fb5e](https://github.com/blurbery/cinesets/commit/512fb5e75dd6cd760deca2fd50ee0ba28db08a20))
+* **posters:** refresh plain posters when artwork becomes available ([ccce8b2](https://github.com/blurbery/cinesets/commit/ccce8b2877bbb4c7f51c637aa0a7eba3066fbdb7))
+* refuse images too big to decode safely, and keep a config.yml holding the API key private ([512fb5e](https://github.com/blurbery/cinesets/commit/512fb5e75dd6cd760deca2fd50ee0ba28db08a20))
+* **schedule:** a job with nothing picked is done, not retried every hour, and jobs no longer drift later ([512fb5e](https://github.com/blurbery/cinesets/commit/512fb5e75dd6cd760deca2fd50ee0ba28db08a20))
+* **scheduler:** require all, only or group for scheduled jobs ([ccce8b2](https://github.com/blurbery/cinesets/commit/ccce8b2877bbb4c7f51c637aa0a7eba3066fbdb7))
+* **silo:** artwork links that could take the API key to another host are no longer fetched ([512fb5e](https://github.com/blurbery/cinesets/commit/512fb5e75dd6cd760deca2fd50ee0ba28db08a20))
+* **silo:** show Silo's reason when it refuses a collection name, and what to do when a section still uses a collection ([db4cf8a](https://github.com/blurbery/cinesets/commit/db4cf8ac3f715614d5975a0a2c99a19eebdec92d))
+* **sync:** keep existing titles when too few replacements are available ([ccce8b2](https://github.com/blurbery/cinesets/commit/ccce8b2877bbb4c7f51c637aa0a7eba3066fbdb7))
+* **sync:** restore posters and details on recovered replacements ([ccce8b2](https://github.com/blurbery/cinesets/commit/ccce8b2877bbb4c7f51c637aa0a7eba3066fbdb7))
+* **sync:** retry ownership verification after timeouts ([ccce8b2](https://github.com/blurbery/cinesets/commit/ccce8b2877bbb4c7f51c637aa0a7eba3066fbdb7))
+* **web:** clear unapplied artwork choices when returning to Automatic ([ccce8b2](https://github.com/blurbery/cinesets/commit/ccce8b2877bbb4c7f51c637aa0a7eba3066fbdb7))
+* **web:** preserve text and list edits on built-in collections ([ccce8b2](https://github.com/blurbery/cinesets/commit/ccce8b2877bbb4c7f51c637aa0a7eba3066fbdb7))
+* **web:** refresh artwork candidates after collection limits change ([ccce8b2](https://github.com/blurbery/cinesets/commit/ccce8b2877bbb4c7f51c637aa0a7eba3066fbdb7))
+* **web:** signing out ends that session even for a copied cookie, and slow clients can't lock everyone out ([512fb5e](https://github.com/blurbery/cinesets/commit/512fb5e75dd6cd760deca2fd50ee0ba28db08a20))
+
+
+### Performance
+
+* **silo:** read show and film ids from Silo's catalog cards instead of looking each show up ([db4cf8a](https://github.com/blurbery/cinesets/commit/db4cf8ac3f715614d5975a0a2c99a19eebdec92d))
+
+
+### Dependencies
+
+* update Pillow to 13.0.0 and certifi to 2026.10.23 for security fixes ([#58](https://github.com/blurbery/cinesets/issues/58)) ([e4862eb](https://github.com/blurbery/cinesets/commit/e4862eb489a6b44dc51715941aec2863f820fcbb))
+
+
+### Documentation
+
+* **readme:** a link to the Discord ([2feecec](https://github.com/blurbery/cinesets/commit/2feecec06153189cf8e009155506c7724ce8cc85))
+
+
+### Tests
+
+* **lists:** the ITVX popular movies list is never stale ([f5f56cd](https://github.com/blurbery/cinesets/commit/f5f56cd5967971f8eef9785a09a954d35a7879b1))
+
+
+### Build
+
+* time zone data in the Docker image, a .dockerignore and a hardened systemd unit ([512fb5e](https://github.com/blurbery/cinesets/commit/512fb5e75dd6cd760deca2fd50ee0ba28db08a20))
+
+
+### Continuous integration
+
+* add a Claude review for pull requests ([#51](https://github.com/blurbery/cinesets/issues/51)) ([dc006d6](https://github.com/blurbery/cinesets/commit/dc006d6c8cd285e2055b73ddd1256d3ff4ea4b8e))
+* no more bot pull requests ([ed5e4d3](https://github.com/blurbery/cinesets/commit/ed5e4d3ef472cde82175078be20d4eb2ccccd613))
+* run the Python 3.9 unit tests on Ubuntu 24.04 ([f5f56cd](https://github.com/blurbery/cinesets/commit/f5f56cd5967971f8eef9785a09a954d35a7879b1))
+* show why a Claude review failed, and run it on an API key with Claude Code directly ([4bb53a3](https://github.com/blurbery/cinesets/commit/4bb53a3938259ba24d47594fa8653951db89ce18))
+* test against Silo build 2519, Jellyfin 12.4 and Emby 4.10.2.0 ([db4cf8a](https://github.com/blurbery/cinesets/commit/db4cf8ac3f715614d5975a0a2c99a19eebdec92d))
+* the Claude review only reads, and a separate step posts it ([512fb5e](https://github.com/blurbery/cinesets/commit/512fb5e75dd6cd760deca2fd50ee0ba28db08a20))
+
 ## [1.6.0](https://github.com/blurbery/cinesets/compare/v1.5.0...v1.6.0) (2026-10-09)
 
 
