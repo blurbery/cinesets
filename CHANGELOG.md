@@ -1,5 +1,46 @@
 # Changelog
 
+## [2.0.0](https://github.com/blurbery/cinesets/compare/v1.6.0...v2.0.0) (2026-12-19)
+
+CineSets now keeps existing collection members when too few replacements are available. Franchise collections can pick up newly released films automatically with an optional TMDB key.
+
+### Before upgrading to 2.0
+
+**Check custom schedules in `config.yml`.** The default schedule already works. If a job only sets `every_hours`, keep its interval and add `all: true` to update every picked collection. Use `group` or `only` to limit the job.
+
+```yaml
+schedule:
+  - {every_hours: 6, group: "charts"}
+  - {every_hours: 168, all: true}
+```
+
+This example updates charts every six hours and all picked collections weekly. The scheduler checks every job before running any of them. An unknown setting, an empty filter or a job combining `all: true` with a filter stops startup. Correct the job and restart the scheduler.
+
+**Docker users** pinned to `:1` will stay on 1.x. After checking your schedule, switch to `ghcr.io/blurbery/cinesets:2.0.0` for this release or `:2` for updates within 2.x. The `:latest` tag moves to 2.0.0.
+
+### Collection sync and recovery
+
+- CineSets verifies additions before removing old titles. If a server skips too many replacements, CineSets keeps the old members and reports the problem for retry.
+- If the server times out during creation, CineSets retries ownership checks before changing the collection. Recreated collections get their posters and metadata back.
+- An empty MDBList response keeps the saved list. Lists with similar names now have separate caches.
+- Scheduled jobs stay on time and skip empty selections without retrying every hour. The CLI rejects `--all` combined with `--only`, `--group` or `--unpicked`.
+
+### Franchises, posters and the dashboard
+
+- Add a TMDB key on the dashboard’s **Lists** tab to pick up new franchise films as they come out. Without a key, CineSets uses the bundled lists, which the project checks weekly against TMDB.
+- TMDB IDs improve matching for Terrifier and Kill Bill: The Whole Bloody Affair.
+- Editing a built-in collection’s text preserves added lists, and removing the last added list preserves the text. CineSets can read affected overrides saved by older dashboards.
+- Plain posters refresh when artwork becomes available. Returning to Automatic clears an unapplied choice, and changing a title limit refreshes the artwork picker immediately.
+
+### Server support and security
+
+- Silo reads IDs from catalogue cards when available and explains rejected collection names and deletion conflicts.
+- CineSets protects API keys in configuration files and when fetching Silo artwork. It rejects oversized images, ends dashboard sessions on sign-out and limits the impact of slow clients.
+- Dependency updates include security fixes in Pillow and certifi. Docker images include time zone data, and the systemd service has tighter restrictions.
+- Compatibility tests now cover Silo build 2519, Jellyfin 12.4 and Emby 4.10.2.0.
+
+[Full changes since v1.6.0](https://github.com/blurbery/cinesets/compare/v1.6.0...v2.0.0)
+
 ## [1.6.0](https://github.com/blurbery/cinesets/compare/v1.5.0...v1.6.0) (2026-10-09)
 
 

@@ -160,11 +160,11 @@ and so do PRs with AI use that wasn't disclosed.
 
 ## Releases
 
-Releases follow [semantic versioning](https://semver.org). When I want one, I run the **Release** workflow by hand
-(Actions, Release, Run workflow) and it opens a release PR that bumps the version and adds to
-[CHANGELOG.md](CHANGELOG.md). When I merge that, the version gets tagged, the notes go up on
-[Releases](https://github.com/blurbery/cinesets/releases), and the Docker image `ghcr.io/blurbery/cinesets` is built
-from the tag for amd64 and arm64 and published as `1.5.0`, `1.5`, `1` and `latest` (for version 1.5.0).
+Each merge to `main` runs the **Release** workflow. It opens or updates the next release PR with a
+[semantic version](https://semver.org) in `cinesets/__init__.py` and notes in [CHANGELOG.md](CHANGELOG.md).
+The version and notes stay on that PR until I merge it. Merging the release PR tags the version, publishes
+the notes on [GitHub Releases](https://github.com/blurbery/cinesets/releases) and builds the Docker image
+`ghcr.io/blurbery/cinesets` for amd64 and arm64. For example, 2.0.0 gets the tags `2.0.0`, `2.0`, `2` and `latest`.
 
 > [!NOTE]
 > You don't need to touch the version number or the changelog.
@@ -173,7 +173,7 @@ from the tag for amd64 and arm64 and published as `1.5.0`, `1.5`, `1` and `lates
 <summary><b>Merging a release PR (for the maintainer)</b></summary>
 
 GitHub doesn't start the checks on a PR made by the release workflow until someone who can write to the repository
-presses **Approve workflows to run** in its merge box. Running the workflow again updates the release PR and asks
+presses **Approve workflows to run** in its merge box. The next merge to `main` can update the release PR and ask
 again, so press it just before merging, wait for the checks to pass, then merge.
 
 To skip that step, give the release workflow a GitHub App of its own:
