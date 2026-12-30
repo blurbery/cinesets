@@ -16,6 +16,8 @@ class Server:
     TYPE = ""
     KEY_PAGE = ""
     SETUP_NOTE = None
+    ORDER_COLLECTIONS = False
+    MEMBERSHIP_BATCH = 1
 
     @staticmethod
     def detect(url, verify=True):
@@ -31,6 +33,12 @@ class Server:
         raise NotImplementedError
 
     # ------------------------------------------------------------ reads
+    # a list that can't be read to its end raises IncompleteRead (servers/__init__.py), never a shorter list
+    def identity(self):
+        """The server's own id, the same at every address it answers on and after a restart, or None if it has none to
+        give. CineSets' record of its collections and the library index each belong to one server."""
+        raise NotImplementedError
+
     def media_libraries(self):
         """[(name, "movie" or "show")] for setup: the libraries worth listing in config.yml, the main one of each
         type first."""
@@ -45,12 +53,17 @@ class Server:
         "poster": bool}], plus "genres" when the server lists them with the titles (the index then keeps them)."""
         raise NotImplementedError
 
+    def use_index(self, index):
+        """The library index a run or the dashboard is about to use, for a server that places collections by it. Each
+        title in index["items"] has the ids of its libraries in "l"."""
+        raise NotImplementedError
+
     def genres(self, ids):
         """{item id: {lower-case genre}} for these items."""
         raise NotImplementedError
 
     def alive(self, ids):
-        """The ones of these item ids the server still has."""
+        """The ones of these item ids the server still has. Asked before a collection is made, moved or added to."""
         raise NotImplementedError
 
     def backdrop_image(self, item_id, width=1920, quality=90):
@@ -76,15 +89,29 @@ class Server:
         raise NotImplementedError
 
     def create_collection(self, name, coll, ids):
-        """Make a collection holding `ids`. Returns (its id, how long the slowest write took)."""
+        """Make a collection, holding `ids` if the server can do that in the same request. Returns (its id, how long the
+        write took) as soon as it is made, so its id is on record before anything else can fail: the engine reads back
+        what it holds and adds the rest."""
         raise NotImplementedError
 
     def wait_until_ready(self, cid, user_id):
         """Return once a new collection can take titles, a poster and details."""
         raise NotImplementedError
 
+    def restore_placement(self, cid, libraries):
+        """Restore a previously verified library assignment."""
+        raise NotImplementedError
+
+    def placement(self, cid, coll):
+        """The current and proposed library IDs. Empty when collections span the server."""
+        raise NotImplementedError
+
     def prepare(self, cid, coll):
-        """Get an existing collection ready before its titles are brought up to date."""
+        """Get an existing collection ready for its new titles. It keeps the place it has until settle()."""
+        raise NotImplementedError
+
+    def settle(self, cid, coll, done):
+        """Finish the move only when all new titles are present. Otherwise restore the old placement."""
         raise NotImplementedError
 
     def members(self, cid, user_id):

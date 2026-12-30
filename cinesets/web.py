@@ -23,6 +23,8 @@ next apply. --demo needs no server, no sign-in and saves nothing.
 import base64
 import collections
 import contextlib
+import copy
+import datetime
 import getpass
 import hashlib
 import hmac
@@ -48,8 +50,8 @@ from urllib.parse import parse_qs, urlparse
 import yaml
 from PIL import Image
 
-from . import __version__, catalog, config, fonts, mosaic, posters, scenes, tmdb
-from .engine import SAFE_ID, Busy, Engine
+from . import __version__, activity, catalog, config, fonts, mosaic, posters, scenes, tmdb
+from .engine import SAFE_ID, Busy, Engine, WrongServer
 from .lists import fetch_list, slug_of
 from .servers import ServerError, connect
 from .store import load_json, save_json
@@ -244,6 +246,41 @@ def _hex(colour):
     return "#%02x%02x%02x" % tuple(colour)
 
 
+def file_stamp(path):
+    """What a file replaced as a whole is told apart by, or None when it isn't there: a new inode or size shows a change
+    even where file times are coarse."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return st.st_ino, st.st_mtime_ns, st.st_size
+
+
+def same_name(a, b):
+    """Whether two collection names look the same on a server: case and spacing don't count."""
+    return " ".join(str(a).split()).casefold() == " ".join(str(b).split()).casefold()
+
+
+def season(coll, today=None):
+    """A seasonal collection's dates as {"from", "to", "now"} (ISO days, both ends included): the window today is in, or
+    else the next one. None for a collection that runs all year."""
+    if not coll.get("active"):
+        return None
+    today = today or datetime.date.today()
+    (m1, d1), (m2, d2) = ((int(x) for x in day.split("-")) for day in coll["active"])
+
+    def day(year, month, d, last):
+        try:
+            return datetime.date(year, month, d)
+        except ValueError:  # 29 February in another year: a window starts the day after, or ends the day before
+            return datetime.date(year, 2, 28) if last else datetime.date(year, 3, 1)
+    for year in range(today.year - 1, today.year + 9):
+        start, end = day(year, m1, d1, False), day(year + ((m1, d1) > (m2, d2)), m2, d2, True)
+        if start <= end and end >= today:
+            return {"from": start.isoformat(), "to": end.isoformat(), "now": start <= today}
+    return None
+
+
 class Dashboard:
     """What the page talks to: config.yml, the catalogue, the poster code and (unless demo) the media server."""
 
@@ -256,8 +293,13 @@ class Dashboard:
         self.ids, self.provisional, self.scene_files = {}, {}, {}
         self.provisional_tiles = {}           # collection key -> mosaic tiles held for this session, as with random picks
         self.rng = random.Random()
+        self.removed, self.removed_lists = {}, {}  # what Remove took out this session, so Undo can put it back in place
+        self.index_problem = None
+        self.index_lock = threading.Lock()    # one look at a replaced library index at a time
+        self.index_stamp, self.restart, self.address = None, None, None
         self.run_state = {"running": False, "command": None, "lines": collections.deque(maxlen=500), "exit": None,
                           "id": None, "total": 0, "problems": 0, "summary": None, "stopped": None}
+        self.pending_review = None
         self.run_lock = threading.Lock()      # the run's lines and its count change together
         self.work = tempfile.mkdtemp(prefix="cinesets-web-")
         if demo:
@@ -270,12 +312,22 @@ class Dashboard:
             self.state, self.engine, self.index = {}, None, None
             self.kind = "demo"
         else:
-            self.cfg_path = config.config_path(cfg_path)
+            # in full, once: runs are started from CineSets' own folder, where a relative path could be another file
+            self.cfg_path = os.path.abspath(config.config_path(cfg_path))
             self.cfg = config.load(self.cfg_path)
+            self.connects = server is None
+            self.connection = self.connection_of(self.cfg)
+            self.address = urlparse(self.cfg["server"]["url"]).netloc.rpartition("@")[2]
             self.engine = Engine(self.cfg, server or connect(self.cfg))
             self.engine.patient = False  # previews ask TMDB once, briefly; runs (their own process) wait it out
-            self.index = self.engine.get_index()
+            self.index_stamp = file_stamp(self.engine.index_file)  # before reading, so a change made meanwhile is seen
+            self.index = None
             self.kind = self.cfg["server"]["type"]
+            try:
+                self.read_index()
+            except Problem as error:
+                # A bad library setting must not prevent access to Lists and setup checks.
+                self.index_problem = str(error)
 
     def close(self):
         shutil.rmtree(self.work, ignore_errors=True)
@@ -289,8 +341,16 @@ class Dashboard:
         stamp = lambda p: os.stat(p).st_mtime_ns if os.path.exists(p) else None
         times = (stamp(self.cfg_path), stamp(self.cfg.path("collections_file")), stamp(self.cfg.path("custom_collections")))
         if times != self.loaded[0]:
+            before = self.cfg["libraries"]
             self.cfg = config.load(self.cfg_path)
             self.engine.cfg, self.engine.style = self.cfg, self.cfg["posters"]
+            self.restart = None if self.connection_of(self.cfg) == self.connection else (
+                "The media server or data folder in config.yml has changed since the dashboard started. Restart the "
+                "dashboard to use the new one.")
+            if self.cfg["libraries"] != before and not self.restart:
+                self.index_problem = None
+                self.reconnect(self.index)
+                self.ids.clear()
             catalogue = {c["key"]: c for c in catalog.load(self.cfg)}
             # A changed limit or list affects both the candidates and any previews picked from them.
             for key, before in (self.loaded[1] or {}).items():
@@ -300,6 +360,105 @@ class Dashboard:
                     self.provisional_tiles.pop(key, None)
             self.loaded = (times, catalogue)
         return self.cfg
+
+    @staticmethod
+    def connection_of(cfg):
+        """The settings the dashboard connects with once, when it starts."""
+        return dict(cfg["server"]), cfg.path("data_dir")
+
+    def check_connection(self):
+        """Refuse work that reads the server or picks its titles once config.yml points at another one: a run would use
+        that one, while this dashboard still has the old one's library."""
+        self.settings_now()
+        if self.restart:
+            raise Problem(self.restart, 409)
+
+    def reconnect(self, index):
+        """A new client for the same server, without what the old one remembered about the library (making one asks the
+        server nothing), and with this index. A server handed to the dashboard, as the tests do, is kept."""
+        srv = connect(self.cfg) if self.connects and not self.restart else self.engine.srv
+        if index is not None:
+            srv.use_index(index)
+        self.engine.srv = srv
+
+    def read_index(self):
+        try:
+            with self.engine.lock(wait=False):
+                self.use_index(self.engine.get_index())
+        except Busy:
+            cached = load_json(self.engine.index_file, None)
+            if self.engine.index_fits(cached, None):
+                self.use_index(cached)
+                return
+            raise Problem("A run is in progress. Refresh the library when it finishes.", 409)
+        except SystemExit:
+            raise Problem("A configured library is missing. Check the library names in config.yml, then refresh.", 409)
+        except (RuntimeError, OSError):
+            raise Problem("Could not read the media server. Check the connection and library access, then refresh.", 409)
+
+    def require_index(self):
+        self.check_connection()
+        if not self.demo and not self.engine.index_fits(self.index, None):
+            raise Problem(self.index_problem or "Libraries changed. Refresh the library in Lists before continuing.", 409)
+
+    def refresh_index(self):
+        """Read the library index again when a run, which is its own process, has replaced it, and forget everything
+        worked out from the old one. A damaged or missing file leaves the last good one in use."""
+        if self.demo:
+            return
+        stamp = file_stamp(self.engine.index_file)
+        self.settings_now()
+        if self.restart:
+            return
+        if not self.engine.index_fits(self.index, None):
+            with self.index_lock:
+                if not self.engine.index_fits(self.index, None):
+                    if self.index_problem and stamp == self.index_stamp:
+                        raise Problem(self.index_problem, 409)
+                    self.read_index()
+            return
+        if stamp is None or stamp == self.index_stamp:
+            return
+        with self.index_lock:
+            if stamp == self.index_stamp:
+                return
+            index = load_json(self.engine.index_file, None)
+            if (isinstance(index, dict) and all(isinstance(index.get(k), dict) for k in ("movie", "show", "items"))
+                    and self.engine.index_fits(index, None)):
+                self.use_index(index)
+            self.index_stamp = stamp
+
+    def use_index(self, index):
+        self.reconnect(index)
+        self.index = index
+        self.index_problem = None
+        self.index_stamp = file_stamp(self.engine.index_file)
+        self.ids, self.provisional, self.provisional_tiles = {}, {}, {}
+
+    def library(self):
+        """The library index in use, for the page: when it was read from the server, and how many titles it has."""
+        if self.demo:
+            return None
+        return {"built": self.index.get("built"), "titles": len(self.index["items"])}
+
+    def refresh_library(self, body=None):
+        """Read the libraries from the server again now, rather than when the next run finds the index too old. The
+        index in use stays until the new one is complete."""
+        if self.demo:
+            raise Problem("Demo mode has no library to read")
+        self.check_connection()
+        try:
+            with self.index_lock, self.engine.lock(wait=False):
+                self.use_index(self.engine.get_index(force=True))
+        except Busy as e:
+            raise Problem(str(e), 409)
+        except (RuntimeError, OSError, SystemExit) as e:
+            if not self.engine.index_fits(self.index, None):
+                message = ("Check the library names in config.yml, then refresh." if isinstance(e, SystemExit)
+                           else "Check the media server connection and library access, then refresh.")
+                raise Problem(message, 502)
+            raise Problem("Could not read the library, so the last copy is still in use.", 502)
+        return {"library": self.library(), "message": f"Library read again: {len(self.index['items'])} titles."}
 
     def catalogue(self):
         if self.demo:
@@ -320,7 +479,7 @@ class Dashboard:
         return self.state if self.demo else load_json(self.engine.state_file, {})
 
     def info(self):
-        return {"version": __version__, "demo": self.demo, "server": self.kind,
+        return {"version": __version__, "demo": self.demo, "server": self.kind, "address": self.address,
                 "config": os.path.basename(self.cfg_path) if self.cfg_path else None, "can_apply": not self.demo,
                 "choices": {k: list(v) for k, v in posters.CHOICES.items()},
                 "accents": {k: {"start": _hex(v[0]), "end": _hex(v[1])} for k, v in posters.ACCENTS.items()},
@@ -345,7 +504,7 @@ class Dashboard:
         cfg = self.settings_now()
         version = config.file_version(self.cfg_path) if not self.demo else "demo"
         return {"posters": cfg["posters"], "collections": cfg["collections"], "limits": cfg["limits"], "version": version,
-                "tmdb": self.tmdb_status(cfg)}
+                "tmdb": self.tmdb_status(cfg), "restart": self.restart}
 
     @staticmethod
     def tmdb_status(cfg):
@@ -354,7 +513,13 @@ class Dashboard:
         return {"set": bool(t.get("api_key")), "from_env": bool(t.get("from_env")), "credit": tmdb.CREDIT}
 
     def collections(self):
+        try:
+            self.refresh_index()
+            library = self.library() if not self.restart else {"problem": self.restart, "restart": True}
+        except Problem as error:
+            library = {"problem": str(error)}
         cfg, state = self.settings_now(), self.read_state()
+        latest = {} if self.demo else activity.latest(self.engine.data)
         out = []
         for group, members in catalog.sections(cfg, list(self.catalogue().values())):
             out.append({"key": group, "name": members[0]["section"], "collections": [{
@@ -364,9 +529,16 @@ class Dashboard:
                 "fixed_titles": len(c["titles"]) if c.get("titles") else None, "custom": bool(c.get("custom")),
                 "limit": c.get("limit"), "built_in_limit": c.get("built_in_limit"),
                 "text": {"label": c["label"], "title": c["title"], "subtitle": c.get("subtitle")},
-                "edited_text": c.get("edited_text") or ([] if not c.get("custom") else list(catalog.TEXT))}
+                "edited_text": c.get("edited_text") or ([] if not c.get("custom") else list(catalog.TEXT)),
+                "movable_lists": self.movable(c), "season": season(c), "latest": latest.get(c["key"]),
+                "on_server": bool((state.get(c["key"]) or {}).get("id"))}
                 for c in members]})
-        return {"sections": out}
+        return {"sections": out, "library": library}
+
+    @staticmethod
+    def movable(coll):
+        """Ordering a source leaves its original definition intact."""
+        return list(coll.get("lists") or [])
 
     @staticmethod
     def artwork_of(coll, state):
@@ -378,34 +550,58 @@ class Dashboard:
         return out
 
     # ------------------------------------------------------------ artwork
+    def sources(self, coll):
+        """The saved copies a collection's titles come from, as they are now: its lists or TMDB collections, and the
+        titles chosen for it. A run, or a check in the dashboard, replaces them."""
+        data = self.engine.data
+        files = [os.path.join(data, "matches.json")]
+        files += [os.path.join(data, "lists", slug.replace("/", "@") + ".json") for slug in coll.get("lists") or []]
+        for field, kind in (("tmdb_collections", "collection"), ("tmdb_add", "movie")):
+            files += [os.path.join(data, "tmdb", f"{kind}-{n}.json") for n in coll.get(field) or []]
+        return [file_stamp(f) for f in files]
+
     def matched(self, coll):
-        """The collection's titles in this library, in order (worked out once per session)."""
+        """The collection's titles in this library, in order: worked out once, and again when the library index or
+        what it's made from has changed."""
         if self.demo:
             return [f"scene-{name}" for name in scenes.SCENES]
-        if coll["key"] not in self.ids:
-            try:
-                self.ids[coll["key"]] = self.engine.resolve(coll, self.index)[0]
-            except (RuntimeError, ServerError, OSError) as e:
-                raise Problem(f"Could not work out what is in {coll['name']}: {e}", 502)
-        return self.ids[coll["key"]]
+        self.check_connection()
+        self.refresh_index()
+        key, index = coll["key"], self.index
+        seen = self.ids.get(key)
+        if seen and seen[0] is index and seen[1] == self.sources(coll):
+            return seen[2]
+        try:
+            ids = self.engine.resolve(coll, index)[0]
+        except (RuntimeError, ServerError, OSError) as e:
+            raise Problem(f"Could not work out what is in {coll['name']}: {e}", 502)
+        if seen and seen[2] != ids:  # the pictures held for previews came from the old titles
+            self.provisional.pop(key, None)
+            self.provisional_tiles.pop(key, None)
+        self.ids[key] = (index, self.sources(coll), ids)  # the files as they are after any were fetched
+        return ids
 
     def candidates(self, coll):
         if self.demo:
             ids = self.matched(coll)
             return [{"id": i, "name": i.split("-", 1)[1].capitalize(), "year": None} for i in ids]
-        return [{"id": i, "name": self.index["items"][i]["n"], "year": self.index["items"][i]["y"]}
-                for i in self.engine.candidates(self.matched(coll), self.index)]
+        ids, index = self.matched(coll), self.index
+        return [{"id": i, "name": index["items"][i]["n"], "year": index["items"][i]["y"]}
+                for i in self.engine.candidates(ids, index)]
 
     def artwork(self, q):
         coll = self.coll(q.get("key"))
         if coll.get("logo"):
             return {"streaming": True, "mode": "auto", "item": None, "candidates": []}
+        self.check_connection()
         return {"streaming": False, **self.artwork_of(coll, self.read_state()), "candidates": self.candidates(coll)}
 
     def known_item(self, item):
         item = str(item or "")
         if not SAFE_ID.match(item):
             raise Problem("That is not an item id")
+        self.check_connection()
+        self.refresh_index()
         if self.demo:
             if item.split("-", 1)[-1] not in scenes.SCENES:
                 raise Problem("That is not one of the demo pictures", 404)
@@ -420,6 +616,7 @@ class Dashboard:
         st = state.get(coll["key"]) or {}
         if st.get("artwork") == "chosen" and not coll.get("logo"):
             return st.get("backdrop_item")
+        self.refresh_index()
         if self.demo:
             names = list(scenes.SCENES)
             return f"scene-{names[zlib.crc32(coll['key'].encode()) % len(names)]}"
@@ -428,15 +625,15 @@ class Dashboard:
         if coll.get("backdrop_item"):
             return coll["backdrop_item"]
         random_art = style["artwork"] == "random" and not coll.get("logo")
-        if (self.provisional.get(coll["key"]) or (None,))[0] is not random_art:
-            ids = self.matched(coll)
-            top = self.engine.candidates(ids, self.index)
-            items = self.index["items"]
-            pick = next((i for i in ids if items[i]["n"] == coll.get("backdrop_title") and items[i]["b"]), None)
+        ids, index = self.matched(coll), self.index  # first: it drops a held pick when the titles have changed
+        held = self.provisional.get(coll["key"])
+        if not held or held[0] is not random_art:
+            top, items = self.engine.candidates(ids, index), index["items"]
+            pick = next((i for i in ids if i in items and items[i]["n"] == coll.get("backdrop_title") and items[i]["b"]), None)
             if random_art:
                 pick = self.rng.choice(top) if top else None
-            self.provisional[coll["key"]] = (random_art, pick or (top[0] if top else None))
-        return self.provisional[coll["key"]][1]
+            held = self.provisional[coll["key"]] = (random_art, pick or (top[0] if top else None))
+        return held[1]
 
     # ------------------------------------------------------------ mosaic posters
     @staticmethod
@@ -602,6 +799,7 @@ class Dashboard:
         if self.demo:
             yield self.state
             return
+        self.require_index()
         try:
             with self.engine.lock(wait=False):
                 state = load_json(self.engine.state_file, {})
@@ -642,8 +840,6 @@ class Dashboard:
         if not text and not body.get("reset"):
             raise Problem("Give a label, title or subtitle")
         with self.lock:
-            path = self.cfg.path("custom_collections")
-            before = open(path).read() if os.path.exists(path) else None
             custom = catalog.read_custom(self.cfg)
             own = next((c for c in custom["collections"] if c.get("key") == coll["key"]), None)
             if coll.get("custom") and own and "group" in own:
@@ -665,18 +861,7 @@ class Dashboard:
                     custom["collections"].append(own)
                 if set(own) == {"key"}:
                     custom["collections"].remove(own)
-            self.write_custom(custom)
-            same = lambda name: " ".join(name.split()).casefold()
-            colls = catalog.load(self.cfg)
-            now = next(c for c in colls if c["key"] == coll["key"])
-            twin = next((c for c in colls if c["key"] != coll["key"] and same(c["name"]) == same(now["name"])), None)
-            if twin and same(now["name"]) != same(coll["name"]):
-                if before is None:
-                    os.remove(path)
-                else:
-                    config._replace(path, before)
-                raise Problem(f"Another collection is already called {twin['name']!r} ({twin['key']}). Change the "
-                              "words so the two names differ.")
+            self.write_custom(custom, coll["key"], coll["name"])
         fresh = self.coll(coll["key"])
         return {"key": coll["key"], "name": fresh["name"], "text": {f: fresh.get(f) for f in catalog.TEXT},
                 "message": "Saved. If the collection is on your server already, it is renamed on the next apply."
@@ -688,6 +873,7 @@ class Dashboard:
         small = body.get("size", "full") == "small"
         if body.get("size", "full") not in ("full", "small"):
             raise Problem("size must be full or small")
+        self.require_index()
         coll = self.coll(body.get("key"))
         if isinstance(body.get("text"), dict):  # words being typed, not saved yet
             draft = self.checked_text(body["text"])
@@ -761,6 +947,8 @@ class Dashboard:
                                                               "collections": config.collections_block(pick),
                                                               "limits": config.limits_block(limits)},
                                               version=body.get("version"), backup=True)
+            except config.NotSaved as e:
+                raise Problem(str(e), 400)
             except config.Changed as e:
                 raise Problem(str(e), 409)
             self.settings_now()
@@ -790,6 +978,8 @@ class Dashboard:
             try:
                 version = config.write_blocks(self.cfg_path, {"tmdb": config.tmdb_block(key)},
                                               version=body.get("version"), backup=True)
+            except config.NotSaved as e:
+                raise Problem(str(e), 400)
             except config.Changed as e:
                 raise Problem(str(e), 409)
             self.ids.clear()  # franchises may hold other films now
@@ -805,6 +995,9 @@ class Dashboard:
         slug = slug_of(body.get("list"))
         if not slug:
             raise Problem("That isn't an MDBList list. Paste its address, like https://mdblist.com/lists/user/list-name")
+        if not self.demo:
+            self.check_connection()
+            self.refresh_index()
         try:
             rows = fetch_list(slug, self.work if self.demo else self.engine.data, patient=False)
         except RuntimeError as e:
@@ -815,7 +1008,8 @@ class Dashboard:
         kind = "show" if len(shows) > len(movies) else "movie"
         found = None
         if not self.demo:
-            found = {k: sum(1 for r in group if Engine.match_row(r, k, self.index)) for k, group in (("movie", movies), ("show", shows))}
+            index = self.index
+            found = {k: sum(1 for r in group if Engine.match_row(r, k, index)) for k, group in (("movie", movies), ("show", shows))}
         return {"list": slug, "url": f"https://mdblist.com/lists/{slug}", "titles": len(rows), "movies": len(movies),
                 "shows": len(shows), "type": kind, "in_library": found,
                 "sample": [str(r.get("title")) for r in (shows if kind == "show" else movies)[:6]]}
@@ -827,8 +1021,26 @@ class Dashboard:
             raise Problem("Give one to ten MDBList lists, like https://mdblist.com/lists/user/list-name")
         return list(dict.fromkeys(slugs))
 
-    def write_custom(self, custom):
-        """Save custom-collections.yml, but only if the catalogue still loads with it."""
+    def check_name(self, colls, key, was=None):
+        """Turn down a new or changed name (`was` is the one before) that another collection has, or that one you
+        removed still has on the server: a run couldn't tell the two apart, and would make only one of them."""
+        name = next(c["name"] for c in colls if c["key"] == key)
+        if was is not None and same_name(name, was):
+            return
+        twin = next((c for c in colls if c["key"] != key and same_name(c["name"], name)), None)
+        if twin:
+            raise Problem(f"Another collection is already called {twin['name']!r} ({twin['key']}). Change the "
+                          "words so the two names differ.")
+        known = {c["key"] for c in colls}
+        left = next((k for k, st in self.read_state().items() if k not in known and isinstance(st, dict)
+                     and st.get("id") and same_name(st.get("name") or "", name)), None)
+        if left:
+            raise Problem(f"A collection you removed here may still be on your server as {name!r}. Delete it first "
+                          f"(./run.sh remove --only {left}), or use another name.")
+
+    def write_custom(self, custom, key=None, was=None):
+        """Save custom-collections.yml, but only if the catalogue still loads with it and, for a collection that is new
+        or has new words (`key`, called `was` before), its name is free (see check_name)."""
         path = self.cfg.path("custom_collections")
         old = open(path).read() if os.path.exists(path) else None
         text = ("# Collections added in the CineSets dashboard, and lists added to the built-in ones. CineSets reads\n"
@@ -838,16 +1050,93 @@ class Dashboard:
                                  allow_unicode=True, width=110))
         config._replace(path, text)
         try:
-            catalog.load(self.cfg)
-        except SystemExit as e:
+            colls = catalog.load(self.cfg)
+            if key:
+                self.check_name(colls, key, was)
+        except (SystemExit, Problem) as e:
             if old is None:
                 os.remove(path)
             else:
                 config._replace(path, old)
             raise Problem(str(e))
 
+    @contextlib.contextmanager
+    def reserved_keys(self):
+        """The keys a new collection can't have besides the catalogue's: every one CineSets has a record or a setting
+        for, since a collection you removed stays on the server under its key and a new one with that key would take it
+        over. Held under the run lock, as a run may be making one of them right now."""
+        keys = set(self.removed)
+        for part in (self.cfg["posters"].get("overrides"), self.cfg["limits"].get("collections"),
+                     self.cfg["collections"]["include"], self.cfg["collections"]["exclude"]):
+            keys.update(part or ())
+        if self.demo:
+            yield keys | set(self.state)
+            return
+        try:
+            with self.engine.lock(wait=False):
+                yield keys | set(self.read_state()) | set(load_json(os.path.join(self.engine.data, "matches.json"), {}))
+        except Busy as e:
+            raise Problem(str(e), 409)
+
+    def put_back(self, key):
+        """Undo Remove: the collection as it was, with its key, so it is still the one on the server."""
+        with self.lock:
+            gone = self.removed.get(key)
+            if not gone or key in self.catalogue():
+                raise Problem("That collection can't be put back any more", 409)
+            custom = catalog.read_custom(self.cfg)
+            custom["collections"].insert(gone["at"], gone["entry"])
+            for group, name in gone["sections"].items():
+                custom["sections"].setdefault(group, name)
+            self.write_custom(custom, key)
+            del self.removed[key]
+            self.ids.pop(key, None)
+        return {"key": key, "restored": True}
+
+    def ordered(self, key, mine, slugs):
+        """`mine` with more lists added: at the end, but a list just taken out goes back between the ones it was between,
+        since the lists' order decides which titles fit. When those have been reordered since, it goes at the end."""
+        out = list(mine)
+        for slug in slugs:
+            before = self.removed_lists.pop((key, slug), [])
+            kept = [x for x in before if x in out]
+            at = len(out)
+            if slug in before and kept and kept == [x for x in out if x in kept]:
+                later = [x for x in before[before.index(slug) + 1:] if x in out]
+                at = out.index(later[0]) if later else out.index(kept[-1]) + 1
+            out.insert(at, slug)
+        return out
+
+    def reorder(self, key, order, expected):
+        """Put a collection's lists in another order, saved straight away. The first ones count most: when there is room
+        for fewer titles than the lists have, theirs go in. `expected` is the order the page had, and a change made
+        elsewhere since is not overwritten."""
+        with self.lock:
+            coll = self.coll(key)
+            mine = self.movable(coll)
+            if not isinstance(order, list) or any(not isinstance(x, str) for x in order) or sorted(order) != sorted(mine) or (
+                    expected is not None and expected != mine):
+                raise Problem("This collection's lists have changed since the page read them. Reload the page and try "
+                              "again.", 409)
+            custom = catalog.read_custom(self.cfg)
+            if len(order) < 2:
+                raise Problem("Choose a collection with two or more lists.")
+            own = next((c for c in custom["collections"] if c.get("key") == coll["key"]), None)
+            if own is None:
+                own = {"key": coll["key"]}
+                custom["collections"].append(own)
+            own["lists" if coll.get("custom") else "list_order"] = list(order)
+            self.write_custom(custom)
+            self.ids.pop(coll["key"], None)
+            return {"key": coll["key"], "lists": self.coll(coll["key"])["lists"], "message": "Order saved."}
+
     def add(self, body):
-        """A new collection from mdblist lists, or more lists for an existing collection."""
+        """A new collection from mdblist lists, more lists for an existing collection, its lists in another order
+        ({"key", "order", "expected"}), or one just removed put back ({"restore": key})."""
+        if body.get("restore"):
+            return self.put_back(str(body["restore"]))
+        if body.get("key") and "order" in body:
+            return self.reorder(body["key"], body["order"], body.get("expected"))
         with self.lock:
             colls = self.catalogue()
             custom = catalog.read_custom(self.cfg)
@@ -865,10 +1154,10 @@ class Dashboard:
                     own = {"key": coll["key"]}
                     custom["collections"].append(own)
                 field = "lists" if coll.get("custom") else "add_lists"
-                own[field] = list(own.get(field) or []) + slugs
+                own[field] = self.ordered(coll["key"], own.get(field) or [], slugs)
                 self.write_custom(custom)
                 self.ids.pop(coll["key"], None)
-                return {"key": coll["key"], "lists": coll["lists"] + slugs}
+                return {"key": coll["key"], "lists": self.coll(coll["key"])["lists"]}
             new = body.get("collection") if isinstance(body.get("collection"), dict) else {}
             title = str(new.get("title") or "").strip()
             subtitle = str(new.get("subtitle") or "").strip() or None
@@ -894,16 +1183,17 @@ class Dashboard:
                 group = words(name)
                 custom["sections"][group] = name
             stem = ("m-" if new["type"] == "movie" else "s-") + (words(f"{title} {subtitle or ''}") or "list")
-            key, n = stem, 2
-            while key in colls:
-                key, n = f"{stem}-{n}", n + 1
-            entry = {"key": key, "group": group, "type": new["type"], "title": title}
+            entry = {"key": stem, "group": group, "type": new["type"], "title": title}
             if subtitle:
                 entry["subtitle"] = subtitle
             entry.update({"accent": accent, "lists": self._slugs(new.get("lists")), "limit": limit})
-            custom["collections"].append(entry)
-            self.write_custom(custom)
-            return {"key": key, "collection": entry}
+            with self.reserved_keys() as reserved:
+                n = 2
+                while entry["key"] in colls or entry["key"] in reserved:
+                    entry["key"], n = f"{stem}-{n}", n + 1
+                custom["collections"].append(entry)
+                self.write_custom(custom, entry["key"])
+            return {"key": entry["key"], "collection": entry}
 
     def remove_custom(self, body):
         """Take out a collection you added, or a list you added; the built-in ones stay as they are."""
@@ -916,14 +1206,17 @@ class Dashboard:
             if slug is None:
                 if not self.catalogue().get(key, {}).get("custom"):
                     raise Problem("Only collections you added can be removed here", 400)
-                custom["collections"].remove(own)
+                at = custom["collections"].index(own)
+                gone = {"entry": own, "at": at, "sections": {k: v for k, v in custom["sections"].items() if k == own["group"]}}
+                del custom["collections"][at]
                 note = ("Removed. If CineSets already made it on your server, it stays there until you delete it "
                         "(./run.sh remove --unpicked).")
             else:
                 field = "add_lists" if "add_lists" in own else "lists"
                 if slug not in (own.get(field) or []):
                     raise Problem("That list was not added by you, so it stays", 400)
-                own[field] = [x for x in own[field] if x != slug]
+                was = own[field]
+                own[field] = [x for x in was if x != slug]
                 if field == "lists" and not own[field]:
                     raise Problem("A collection needs at least one list; remove the collection instead")
                 if field == "add_lists" and not own[field]:
@@ -933,9 +1226,126 @@ class Dashboard:
                 note = "Removed the list."
             self.write_custom(custom)
             self.ids.pop(key, None)
+            if slug is None:
+                self.removed[key] = gone
+            else:
+                self.removed_lists[(key, slug)] = was
         return {"removed": True, "message": note}
 
     # ------------------------------------------------------------ dry run and apply
+    @contextlib.contextmanager
+    def review_engine(self):
+        if self.demo:
+            raise Problem("Connect a media library first.")
+        with self.lock:
+            self.require_index()
+            engine = Engine(self.cfg, connect(self.cfg) if self.connects else self.engine.srv)
+            engine.patient = False
+            with self.locked_engine(engine):
+                yield engine
+
+    @contextlib.contextmanager
+    def locked_engine(self, engine):
+        try:
+            with engine.lock(wait=False):
+                yield engine
+        except WrongServer:
+            if not load_json(engine.server_file, None):
+                raise Problem("This older ownership record needs confirmation. Check the server address and IDs, "
+                              "then run ./run.sh plan for adopt --only or recovery steps.", 409)
+            raise Problem("These collections belong to another server. Check the address or use a separate data "
+                          "folder before continuing.", 409)
+        except (Busy, ValueError) as error:
+            raise Problem(str(error), 409)
+        except (RuntimeError, OSError, SystemExit):
+            raise Problem("Could not verify the library or server. Check setup and try again.", 409)
+
+    def review_changes(self, body):
+        from . import review
+        with self.review_engine() as engine:
+            picked = catalog.picked(self.cfg, list(self.catalogue().values()), quiet=True)
+            selected = {c["key"]: c for c in picked}
+            keys = body.get("keys", list(selected))
+            if not isinstance(keys, list) or not keys or not all(isinstance(k, str) and k in selected for k in keys):
+                raise Problem("Pick and save the collections you want to review first.")
+            token = body.get("review")
+            if token is None:
+                token = secrets.token_hex(16)
+                self.pending_review = {"token": token, "rows": {}, "keys": list(dict.fromkeys(keys))}
+            pending = self.pending_review
+            if not pending or token != pending["token"] or keys != pending["keys"]:
+                raise Problem("The selection changed. Start a new review.", 409)
+            batch = keys[:review.BATCH]
+            result, proof = review.batch(engine, [selected[k] for k in batch])
+            if "settings" in pending and any(proof[k] != pending[k] for k in ("settings", "built")):
+                raise Problem("The settings or index changed. Start a new review.", 409)
+            pending.update(settings=proof["settings"], built=proof["built"], keys=keys[len(batch):])
+            pending["rows"].update(proof["rows"])
+            if not result.listed:
+                pending["rows"].clear()
+            return {"review": token, "rows": list(result.rows.values()), "verified": result.listed,
+                    "remaining": pending["keys"] if result.listed else [], "summary": result.summary(),
+                    "server": self.address, "libraries": [x["name"] for x in self.cfg["libraries"]],
+                    "version": config.file_version(self.cfg_path), "built": proof["built"]}
+
+    def match_details(self, body):
+        from . import matches
+        with self.review_engine() as engine:
+            coll = self.coll(body.get("key"))
+            key = coll["key"]
+            index = engine.get_index(strict=True)
+            if "search" in body:
+                query = str(body["search"]).strip().casefold()
+                found = []
+                for iid, item in index["items"].items():
+                    if query and item.get("k") == coll["kind"] and query in (item.get("n") or "").casefold():
+                        found.append({"id": iid, "title": matches.title(index, iid)})
+                        if len(found) >= 25:
+                            break
+                return {"results": found}
+            if "action" in body:
+                matches.change(engine.data, key, body["action"], body.get("item"), index, coll["kind"])
+                self.ids.pop(key, None)
+                self.pending_review = None
+            detail = {}
+            ids, _, _ = engine.resolve(coll, index, explain=detail)
+            return dict(detail, need=max(1, engine.minimum(coll, self.cfg["defaults"]["min_items"])),
+                        sources=activity.sources(engine.data, coll, self.cfg),
+                        members=[matches.title(index, i) for i in ids])
+
+    def run_history(self):
+        if self.demo:
+            raise Problem("Connect a media library first.")
+        self.check_connection()
+        try:
+            verify = any(s.get("server_id") for s in activity.snapshots(self.engine.data))
+            identity = self.engine.server_now() if verify else {}
+        except (RuntimeError, OSError):
+            identity = {}  # History remains readable offline. Restore needs a verified server.
+        return activity.report(self.cfg, identity)
+
+    def restore(self, body):
+        from . import review
+        if self.demo:
+            raise Problem("Connect a media library first.")
+        # Keep the run lock for every server operation, without blocking unrelated settings edits.
+        with self.lock:
+            self.require_index()
+            coll = copy.deepcopy(self.coll(body.get("key")))
+            cfg = copy.deepcopy(self.cfg)
+            engine = Engine(cfg, connect(cfg) if self.connects else self.engine.srv)
+            engine.patient = False
+            self.pending_review = None
+        with self.locked_engine(engine):
+            return review.restore(engine, coll, body.get("token"), body.get("confirm") is True, body.get("revision"))
+
+    def setup_report(self):
+        from . import doctor
+        if self.demo:
+            raise Problem("Connect a media library first.")
+        self.check_connection()
+        return {"checks": doctor.report(self.cfg, self.engine.srv)}
+
     def run_command(self, command):
         return [sys.executable, "-m", "cinesets", command, "--config", self.cfg_path]
 
@@ -949,7 +1359,23 @@ class Dashboard:
             if self.run_state["running"]:
                 raise Problem("A run is already going", 409)
             env = dict(os.environ, PYTHONUNBUFFERED="1")
-            proc = subprocess.Popen(self.run_command(command), cwd=config.ROOT, env=env, stdout=subprocess.PIPE,
+            self.require_index()
+            argv = self.run_command(command)
+            if "review" in body or "keys" in body:
+                pending, keys = self.pending_review, body.get("keys")
+                if (command != "apply" or not pending or body.get("review") != pending["token"]
+                        or not isinstance(keys, list) or not keys
+                        or not all(isinstance(k, str) and k in pending["rows"] for k in keys)
+                        or activity.digest(self.cfg) != pending["settings"]):
+                    raise Problem("Review the saved selection again before applying.", 409)
+                proof = dict(pending, rows={k: pending["rows"][k] for k in keys})
+                proof["files"] = activity.revisions(self.cfg_path, self.cfg)
+                path = os.path.join(self.work, "approved.json")
+                save_json(path, proof)
+                env["CINESETS_REVIEW"] = path
+                argv += ["--only", ",".join(proof["rows"])]
+                self.pending_review = None
+            proc = subprocess.Popen(argv, cwd=config.ROOT, env=env, stdout=subprocess.PIPE,
                                     stderr=subprocess.STDOUT, text=True, bufsize=1)
             with self.run_lock:
                 self.run_state.update(running=True, command=command, exit=None, id=secrets.token_hex(6), total=0,
@@ -1000,6 +1426,12 @@ class Dashboard:
 
 
 ROUTES = {
+    ("POST", "/api/library"): lambda app, q, body: app.refresh_library(body),
+    ("POST", "/api/review"): lambda app, q, body: app.review_changes(body),
+    ("POST", "/api/matches"): lambda app, q, body: app.match_details(body),
+    ("GET", "/api/history"): lambda app, q, body: app.run_history(),
+    ("GET", "/api/check"): lambda app, q, body: app.setup_report(),
+    ("POST", "/api/restore"): lambda app, q, body: app.restore(body),
     ("GET", "/api/info"): lambda app, q, body: app.info(),
     ("GET", "/api/settings"): lambda app, q, body: app.settings(),
     ("GET", "/api/collections"): lambda app, q, body: app.collections(),
@@ -1117,7 +1549,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 raise Problem("Sign in first", 401)
             body = self.read_json() if method == "POST" else {}
             q = {k: v[0] for k, v in parse_qs(url.query).items()}
-            with self.slot():
+            writing = url.path == "/api/restore" and body.get("confirm") is True
+            with self.slot(), self.server.restore_slot(writing):
                 result = ROUTES[(method, url.path)](self.server.app, q, body)
             if isinstance(result, tuple):
                 return self.send(200, result[0], result[1])
@@ -1272,24 +1705,57 @@ class DashboardServer(http.server.ThreadingHTTPServer):
     daemon_threads = True
 
     def __init__(self, *args, **kw):
+        self.open_connections = set()
+        self.closing = False
+        self.restoring = 0
+        self.drained = threading.Condition()
         super().__init__(*args, **kw)
-        self.open_connections = threading.BoundedSemaphore(CONNECTIONS_MOST)
 
-    def process_request(self, request, client_address):
-        if not self.open_connections.acquire(blocking=False):
-            self.shutdown_request(request)
+    @contextlib.contextmanager
+    def restore_slot(self, writing):
+        if not writing:
+            yield
             return
+        with self.drained:
+            if self.closing:
+                raise Problem("The dashboard is stopping. Preview the restore again after restarting.", 503)
+            self.restoring += 1
         try:
-            super().process_request(request, client_address)
-        except BaseException:
-            self.open_connections.release()
-            raise
-
-    def process_request_thread(self, request, client_address):
-        try:
-            super().process_request_thread(request, client_address)
+            yield
         finally:
-            self.open_connections.release()
+            with self.drained:
+                self.restoring -= 1
+                self.drained.notify_all()
+
+    def verify_request(self, request, client_address):
+        with self.drained:
+            if len(self.open_connections) >= CONNECTIONS_MOST:
+                return False
+            self.open_connections.add(request)
+            return True
+
+    def shutdown_request(self, request):
+        # socketserver calls this after a refusal, a failed thread start or a finished request.
+        try:
+            super().shutdown_request(request)
+        finally:
+            with self.drained:
+                self.open_connections.discard(request)
+                if not self.open_connections:
+                    self.drained.notify_all()
+
+    def server_close(self):
+        super().server_close()
+        # Wake idle readers and let workers finish starting their header timers before Python exits.
+        # A slow server call must not hold up shutdown indefinitely.
+        with self.drained:
+            self.closing = True
+            for request in self.open_connections:
+                with contextlib.suppress(OSError):
+                    request.shutdown(socket.SHUT_RD)
+            # Leave time for a confirmed Restore to finish, without extending the wait for idle clients.
+            self.drained.wait_for(lambda: not self.restoring, timeout=8)
+            self.drained.wait_for(lambda: not self.open_connections, timeout=1)
 
 
 def make_server(app, host="127.0.0.1", port=8095, sign_in=True, public=False, hosts=None):
@@ -1336,15 +1802,35 @@ def serve(cfg_path=None, host=None, port=None, demo=False, sign_in=None, public=
     hosts = check_hosts(web.get("hosts"))
     print("Demo mode: made-up artwork, no server, no sign-in, nothing saved." if demo else
           "Reading your settings and library...")
+    stopping = False
+
+    def stop(signum, frame):
+        # A signal can arrive midway through handing the socket to a worker. Interrupting that handoff
+        # makes socketserver close the socket while the worker is still using it.
+        nonlocal stopping
+        stopping = True
+
     app = Dashboard(cfg_path, demo)
-    try:
-        httpd = make_server(app, host, port, sign_in, public, hosts)
-    except OSError as e:
-        app.close()
-        raise SystemExit(f"Could not start the dashboard on {host}:{port} ({e.strerror or e}). Try another --port.")
-    except SystemExit:
-        app.close()
-        raise
+    with contextlib.ExitStack() as cleanup:
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            previous = signal.signal(sig, stop)
+            if previous is not None:
+                cleanup.callback(signal.signal, sig, previous)
+        cleanup.callback(app.close)
+        try:
+            httpd = make_server(app, host, port, sign_in, public, hosts)
+        except OSError as e:
+            raise SystemExit(f"Could not start the dashboard on {host}:{port} ({e.strerror or e}). Try another --port.")
+        cleanup.callback(httpd.server_close)
+        _announce(app, host, port, sign_in, public)
+        httpd.timeout = 0.2  # check for a stop even when no one is connecting
+        while not stopping:
+            httpd.handle_request()
+    print("\nDashboard stopped.")
+
+
+def _announce(app, host, port, sign_in, public):
+    demo = app.demo
     address = f"http://{_address(host)}:{port}/"
     if demo or not sign_in:
         print(f"\nCineSets dashboard{' (demo)' if demo else ''}: {address}\n")
@@ -1368,17 +1854,6 @@ def serve(cfg_path=None, host=None, port=None, demo=False, sign_in=None, public=
               "the internet (see docs/dashboard.md).")
     print("Press Ctrl+C to stop it.")
     sys.stdout.flush()
-
-    def stop(signum, frame):
-        raise KeyboardInterrupt  # docker stop and systemctl stop: tidy up as Ctrl+C does
-    signal.signal(signal.SIGTERM, stop)
-    try:
-        httpd.serve_forever()
-    except KeyboardInterrupt:
-        print("\nDashboard stopped.")
-    finally:
-        httpd.server_close()
-        app.close()
 
 
 def manage(cfg_path, what, host=None, port=None):

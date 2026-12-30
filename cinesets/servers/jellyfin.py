@@ -14,7 +14,7 @@ from urllib.parse import urlparse
 import requests
 
 from .. import __version__
-from . import ServerError, chunks, public_info, send, verify_setting, warn_plain_http
+from . import BUSY, IncompleteRead, ServerError, chunks, public_info, send, verify_setting, warn_plain_http
 from .base import Server
 
 PAGE = 5000
@@ -32,8 +32,9 @@ class JellyfinCalls(Server):
     def all_items(self, query, what, pause=0.0, keep=None):
         """Every item an /Items query returns, a page at a time, in a fixed order. A short page is not taken as the
         end, since a server or a proxy in front of it may send fewer items than asked for: reading stops at an empty
-        page. The first page also asks how many there are, to say so if fewer came back. With `keep`, each item is
-        cut down to keep(item) as its page arrives, so a big library is never held in memory whole."""
+        page. The first page also asks how many there are. If fewer came back, or the same page comes twice, the list
+        isn't whole, and that raises IncompleteRead. With `keep`, each item is cut down to keep(item) as its page
+        arrives, so a big library is never held in memory whole."""
         out, seen, start, total = [], set(), 0, None
         while True:
             page = self.get(f"/Items?{query}&StartIndex={start}&Limit={PAGE}&{ORDER}"
@@ -42,16 +43,26 @@ class JellyfinCalls(Server):
                 total = page.get("TotalRecordCount")
             new = [i for i in page["Items"] if i["Id"] not in seen]
             if not new:
-                if page["Items"]:  # the same items again: the server ignored StartIndex, so stop, not loop forever
-                    print(f"   the server sent the same page of {what} twice; anything after it was not read")
+                # the same items again: the server ignored StartIndex. Fine if that was all of them
+                if page["Items"] and not (isinstance(total, int) and len(seen) >= total):
+                    raise IncompleteRead(f"the server sent the same page of {what} twice, so the rest can't be read")
                 break
             seen.update(i["Id"] for i in new)
             out += [keep(i) for i in new] if keep else new
             start += len(page["Items"])
             time.sleep(pause)
         if isinstance(total, int) and len(seen) < total:
-            print(f"   {what}: the server counted {total} but sent {len(seen)}; the others were not read")
+            raise IncompleteRead(f"{what}: the server counted {total} but sent {len(seen)}")
         return out
+
+    def identity(self):
+        """The id in Jellyfin's public information, made when it was installed."""
+        try:
+            return self.get("/System/Info/Public").get("Id") or None
+        except ServerError as e:
+            if e.status != 404:
+                raise
+            return None
 
     # ------------------------------------------------------------ libraries
     def media_libraries(self):
@@ -74,6 +85,9 @@ class JellyfinCalls(Server):
                     "poster": bool((it.get("ImageTags") or {}).get("Primary"))}
         return self.all_items(f"Recursive=true&IncludeItemTypes={item_type}&Fields=ProviderIds,ProductionYear"
                               f"&CollapseBoxSetItems=false&ParentId={folder}", f"library {name!r}", pause=0.5, keep=title)
+
+    def use_index(self, index):
+        """Nothing to do: Jellyfin collections aren't tied to a library."""
 
     def genres(self, ids):
         return {i["Id"]: {g.lower() for g in (i.get("Genres") or [])}
@@ -116,11 +130,23 @@ class JellyfinCalls(Server):
             try:
                 if self.item(user_id, cid).get("Path"):
                     return
-            except ServerError:
-                pass
+            except ServerError as e:
+                if e.status in BUSY:
+                    raise
             time.sleep(1)
 
+    def restore_placement(self, cid, libraries):
+        """Restore a previously verified library assignment."""
+        pass  # collections span the server
+
+    def placement(self, cid, coll):
+        """The current and proposed library IDs. Empty when collections span the server."""
+        return [], []
+
     def prepare(self, cid, coll):
+        """Nothing to do: Jellyfin collections aren't tied to a library."""
+
+    def settle(self, cid, coll, done):
         """Nothing to do: Jellyfin collections aren't tied to a library."""
 
     def members(self, cid, user_id):
@@ -130,13 +156,13 @@ class JellyfinCalls(Server):
     def add_items(self, cid, ids):
         """Returns the slowest write. Adding a title twice changes nothing, so a failed write is tried again."""
         slowest = 0.0
-        for batch in chunks(ids):
+        for batch in chunks(ids, self.MEMBERSHIP_BATCH):
             slowest = max(slowest, self.timed("POST", f"/Collections/{cid}/Items?Ids={','.join(batch)}", retry=True)[1])
         return slowest
 
     def remove_items(self, cid, ids):
         slowest = 0.0
-        for batch in chunks(ids):
+        for batch in chunks(ids, self.MEMBERSHIP_BATCH):
             slowest = max(slowest, self.timed("DELETE", f"/Collections/{cid}/Items?Ids={','.join(batch)}",
                                               retry=True)[1])
         return slowest
@@ -144,7 +170,9 @@ class JellyfinCalls(Server):
     def poster_tag(self, cid, user_id):
         try:
             return (self.item(user_id, cid).get("ImageTags") or {}).get("Primary")
-        except ServerError:
+        except ServerError as e:
+            if e.status in BUSY:
+                raise
             return None
 
     def has_poster(self, cid, user_id, changed_from=None, tries=5):
@@ -185,6 +213,9 @@ class JellyfinCalls(Server):
         except ServerError as e:
             if e.status != 404:  # gone already, by a try whose answer was lost on the way back
                 raise
+
+    ORDER_COLLECTIONS = False
+    MEMBERSHIP_BATCH = 40
 
     def arrange(self, owned):
         """Nothing to do: the sort names set_details writes keep Jellyfin's Collections page in order."""

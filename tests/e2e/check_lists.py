@@ -28,7 +28,7 @@ import yaml
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, ROOT)
 
-from cinesets.lists import SLUG  # noqa: E402
+from cinesets.lists import SLUG, usable_rows  # noqa: E402
 
 AGENT = "Mozilla/5.0 (compatible; CineSets; +https://github.com/blurbery/cinesets)"
 NOUN = {"movie": "movies", "show": "shows"}
@@ -60,6 +60,10 @@ def verdict(slug, rows, users, today):
     """None if the list is fine, else what is wrong with it. rows is what mdblist answered."""
     if not isinstance(rows, list):
         return "mdblist did not answer with a list"
+    try:
+        rows = usable_rows(rows)
+    except ValueError:
+        return "malformed media row"
     if not rows:
         return "empty"
     for key, group, kind in users:

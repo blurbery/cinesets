@@ -19,6 +19,10 @@ it sits on the page, without knowing which server it's talking to.
 | `lists.py` | Fetches public MDBList lists, refreshing them every few hours and keeping a copy in case MDBList is down |
 | `tmdb.py` | With a TMDB key (optional), keeps franchise lists in step with their TMDB collections, keeping a copy for a day and in case TMDB is down. The weekly franchise check uses the same rules |
 | `engine.py` | The library index, list matching, posters and the writes, with the safety rules: CineSets only touches collections it made, writes only what changed and backs off when a server struggles |
+| `matches.py` | Resolves pins and exclusions before narrowing a collection to one library, checking genres and capping its size |
+| `review.py` | Compares live membership and placement, verifies approved changes under the run lock and restores earlier membership |
+| `activity.py` | Saves bounded run summaries and recovery snapshots separately from the ownership record |
+| `doctor.py` | Checks setup and compares the dashboard and scheduler environments |
 | `posters.py` | Draws the posters |
 | `mosaic.py` | Mosaic posters: picks and keeps each one's tiles and lays out the grid of the collection's own posters |
 | `logos.py` | Downloads the streaming logos onto your server |
@@ -36,9 +40,9 @@ answer is "nothing to do", so no server inherits behaviour it didn't choose.
 | Group | Questions |
 |---|---|
 | Setup | `TYPE` (its `server.type`), `KEY_PAGE`, `SETUP_NOTE`, `trim(url)` (tidy a pasted address's path) and `detect(url, verify)` (is this my kind of server, and what's its own address? no API key needed) |
-| Reads | `media_libraries`, `library_folders`, `library_items`, `genres`, `alive`, `backdrop_image`, `poster_image` (a title's own poster, for mosaic posters) |
-| Collections | `admin_user`, `list_collections`, `create_collection`, `wait_until_ready`, `members`, `add_items`, `remove_items`, `upload_poster`, `set_details`, `delete_collection` |
-| Placement | `narrow` (which matched titles a collection can hold), `prepare` (get a collection ready before its titles change) and `arrange` (put the collections in page order after a run) |
+| Reads | `identity`, `use_index`, `media_libraries`, `library_folders`, `library_items`, `genres`, `alive`, `backdrop_image`, `poster_image` (a title's own poster, for mosaic posters) |
+| Collections | `admin_user`, `list_collections`, `create_collection`, `wait_until_ready`, `members`, `MEMBERSHIP_BATCH` (titles per request), `add_items`, `remove_items`, `upload_poster`, `set_details`, `delete_collection` |
+| Placement | `placement` (current and proposed libraries), `restore_placement`, `settle` (finish or roll back a move), `narrow` (which matched titles a collection can hold), `prepare` (get a collection ready before its titles change) and `arrange` (put the collections in page order after a run) |
 
 `SERVERS` in `cinesets/servers/__init__.py` lists the server types and their names. Each type's module is
 `cinesets/servers/<type>.py`, and `servers.connect(cfg)` loads only the one in `config.yml`, so an Emby install
@@ -67,14 +71,14 @@ and passes `server.verify` with every request.
 | A collection is | a BoxSet, shown server-wide | a BoxSet, shown server-wide | a manual library collection, in one library |
 | Which titles it can hold (`narrow`) | all of them | all of them | those in its library: the first of its type in `config.yml`, or the one holding at least two thirds of its titles (an anime or an international library, say). Setup lists each type's biggest library first |
 | A title is | Emby's item id | Jellyfin's item id | a Silo content id such as `movie-tmdb-105` |
-| Matching ids | every provider id comes with the title | every provider id comes with the title | a content id carries one; a show's others are looked up once and kept in `data/silo-ids.json` (again after a week if some were missing) |
+| Matching ids | every provider id comes with the title | every provider id comes with the title | the catalogue supplies provider IDs on recent servers. Older servers use the content ID and cache extra show IDs in `data/silo-ids.json` (again after a week if some were missing) |
 | A collection's titles | read without a user | read as the administrator (Jellyfin only lists them for a user) | read from the collection |
 | Adding titles | 40 at a time | 40 at a time | one at a time, with a short pause between them |
 | A title's own poster (`poster_image`, for mosaics) | its primary image | its primary image | the signed `poster_url` in its catalogue entry, fetched like a backdrop: the API key goes only to Silo's own address |
 | Which titles have a poster | `ImageTags` in the library listing | `ImageTags` in the library listing | `poster_url` or `poster_thumbhash` on the catalogue's cards |
 | Poster | uploaded as base64 | uploaded as base64 | uploaded as a file |
 | Order inside a collection | `DisplayOrder` | `DisplayOrder` | a default sort: release date or title |
-| Order on the page (`arrange`) | a locked sort name, so nothing to do | a sort name (Jellyfin can't lock it), so nothing to do | Silo's per-library order list, rewritten only when it changes and without moving collections CineSets didn't make |
+| Order on the page (`arrange`) | a locked sort name, so nothing to do | a sort name (Jellyfin can't lock it), so nothing to do | Silo's per-library order list, rewritten only when it changes and without moving personal or unpicked collections |
 
 Jellyfin began as a fork of Emby and their APIs are still close, so `jellyfin.py` started as a copy of `emby.py`.
 They're kept as two modules on purpose: a fix for one server can't change what the other gets, and each can follow

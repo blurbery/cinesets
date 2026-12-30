@@ -59,7 +59,7 @@
         <span class="topbar-sep" aria-hidden="true"></span>
         <span id="run-wrap" class="btn-group">
           <button id="plan-btn" class="btn" type="button">Dry run</button>
-          <button id="apply-btn" class="btn" type="button">Apply</button>
+          <button id="apply-btn" class="btn" type="button">Review changes</button>
         </span>
         <button id="log-btn" class="btn btn-icon" type="button" aria-label="Show the run log" aria-expanded="false" aria-controls="runlog" title="Run log">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h10" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
@@ -76,6 +76,13 @@
       </span>
     </div>
 
+    <div id="library-warning" class="banner banner-offline" role="alert" hidden>
+      <span id="library-problem" class="banner-text"></span>
+      <span class="banner-actions">
+        <button id="library-retry" class="btn btn-small" type="button">Refresh library</button>
+      </span>
+    </div>
+
     <div id="offline" class="banner banner-offline" role="alert" hidden>
       <span id="offline-text" class="banner-text"></span>
       <span class="banner-actions">
@@ -88,7 +95,7 @@
       <ol class="intro-steps">
         <li><span>Turn collections on in <button id="intro-collections" class="link-btn" type="button">Collections</button>.</span></li>
         <li><span>Design their posters in Design, for a whole section or one poster at a time.</span></li>
-        <li><span>Press Save, then Apply to make them on <span id="intro-server">your media server</span>.</span></li>
+        <li><span>Press Save, then Review changes to make them on <span id="intro-server">your media server</span>.</span></li>
       </ol>
       <button id="intro-close" class="btn btn-small" type="button">Got it</button>
     </section>
@@ -106,6 +113,10 @@
               <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5" fill="none" stroke="currentColor" stroke-width="2"/><path d="M16 16l4 4" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
               <input type="search" id="col-search" class="field" placeholder="Search by name or key" aria-label="Search collections by name or key" autocomplete="off" spellcheck="false">
             </div>
+            <label class="filter-field">
+              <span>Show</span>
+              <select id="col-filter" class="field"></select>
+            </label>
             <div class="btn-group">
               <button id="all-on" class="btn" type="button">Turn all on</button>
               <button id="all-off" class="btn" type="button">Turn all off</button>
@@ -125,8 +136,12 @@
               <input id="most-input" class="num" type="number" step="1" inputmode="numeric" aria-label="Most titles in any collection">
             </label>
           </section>
+          <label class="check-field all-later">
+            <input id="all-later" class="check" type="checkbox">
+            <span>Turn on everything that updates add, new sections included. Otherwise only the sections and collections you choose are on.</span>
+          </label>
           <div id="col-cards" class="col-cards"></div>
-          <p id="col-empty" class="empty" hidden>No collections match your search.</p>
+          <p id="col-empty" class="empty" hidden>No collections match your search and filter.</p>
         </div>
       </section>
 
@@ -136,9 +151,14 @@
           <div class="col-toolbar">
             <div class="col-title">
               <h1>Lists</h1>
-              <p class="muted">Where each collection's titles come from. List changes are kept straight away, without Save, and reach your media server on the next apply.</p>
+              <p class="muted"><span class="tag">Saved immediately</span> Where each collection's titles come from. List changes don't wait for Save, and reach your media server on the next apply.</p>
             </div>
             <a class="btn" href="https://mdblist.com/lists/" target="_blank" rel="noopener noreferrer">Find lists on MDBList</a>
+          </div>
+
+          <div id="lib-row" class="lib-row" hidden>
+            <p id="lib-status" class="muted" role="status"></p>
+            <button id="lib-refresh" class="btn btn-small" type="button">Refresh library</button>
           </div>
 
           <section class="card newcol" aria-labelledby="nc-heading">
@@ -228,7 +248,10 @@
           </section>
 
           <div class="lists-toolbar">
-            <h2>Every collection</h2>
+            <div class="lists-title">
+              <h2>Every collection</h2>
+              <p class="hint">Earlier lists fill the collection first. Use the arrows to change their order. You can move built-in lists, but you can’t remove them.</p>
+            </div>
             <div class="search">
               <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5" fill="none" stroke="currentColor" stroke-width="2"/><path d="M16 16l4 4" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
               <input type="search" id="lists-search" class="field" placeholder="Search by name or key" aria-label="Search collections by name or key" autocomplete="off" spellcheck="false">
@@ -339,7 +362,7 @@
             <section id="text-panel" class="card textcard" aria-labelledby="text-heading">
               <div class="artwork-head">
                 <h2 id="text-heading">Text</h2>
-                <span class="art-status">Save text (or Save at the top) keeps it. Your media server shows it after the next apply.</span>
+                <span class="art-status">Save text (or Save) keeps it. Your media server shows it after the next apply.</span>
               </div>
               <div class="text-grid">
                 <div class="nc-field">
@@ -385,7 +408,7 @@
                 </button>
               </div>
               <p id="art-mosaic-hint" class="hint" hidden>This poster is a mosaic of the collection's own posters. Shuffle picks new ones. Choose is for a single artwork, so it's off while Artwork is Mosaic.</p>
-              <p class="hint">Artwork choices are kept as soon as you make them, without Save. Your media server shows them after the next apply.</p>
+              <p class="hint"><span class="tag">Saved immediately</span> Artwork choices don't wait for Save. Your media server keeps its last poster until the next apply.</p>
               <div id="chooser" class="chooser" hidden>
                 <div class="chooser-head">
                   <span id="chooser-msg"></span>
@@ -434,6 +457,8 @@
       <div class="runlog-head">
         <h2 id="runlog-heading">Run log</h2>
         <span id="run-status" class="run-status" role="status" aria-live="polite"></span>
+        <button id="history-btn" class="btn btn-small" type="button">Last run</button>
+        <button id="checks-btn" class="btn btn-small" type="button">Check setup</button>
         <button id="runlog-close" class="btn btn-icon btn-small" type="button" aria-label="Hide the run log">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
         </button>
@@ -446,12 +471,22 @@
     <div id="mobilebar" class="mobilebar">
       <span id="m-dirty" class="dirty"></span>
       <button id="m-save" class="btn btn-primary" type="button" disabled>Save</button>
-      <button id="m-apply" class="btn" type="button">Apply</button>
+      <button id="m-apply" class="btn" type="button">Review changes</button>
     </div>
   </div>
 
   <div id="sr-live" class="vh" aria-live="polite"></div>
   <div id="toasts" class="toasts" role="status" aria-live="polite"></div>
+
+  <dialog id="inspector" class="dialog inspector" aria-labelledby="inspector-title">
+    <header>
+      <button id="inspector-close" type="button" class="btn btn-small">Close</button>
+      <h2 id="inspector-title"></h2>
+      <p id="inspector-summary" role="status"></p>
+    </header>
+    <div id="inspector-body" tabindex="0"></div>
+    <footer id="inspector-actions"></footer>
+  </dialog>
 
   <dialog id="confirm" class="dialog" aria-labelledby="confirm-title" aria-describedby="confirm-text">
     <form method="dialog">

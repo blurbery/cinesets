@@ -499,7 +499,9 @@ def test_a_new_collection_from_lists_goes_in_its_own_file(lists_site):
     mine = sections["my-lists"]["collections"][0]
     assert sections["my-lists"]["name"] == "My lists" and mine["custom"] and mine["limit"] == 25
     assert mine["lists"] == ["someone/best-heists"]
-    assert call("/api/lists/add", {"collection": new})[1]["key"] == "m-heist-movies-2"    # keys stay unique
+    status, out = call("/api/lists/add", {"collection": new})
+    assert status == 400 and "(m-heist-movies)" in out["error"]                            # and so do names
+    assert call("/api/lists/add", {"collection": {**new, "title": "Heist!"}})[1]["key"] == "m-heist-movies-2"    # keys stay unique
     for bad in ({**new, "lists": ["nope"]}, {**new, "title": ""}, {**new, "type": "film"}, {**new, "limit": 0},
                 {**new, "accent": "beige"}, {**new, "section_name": ""}):
         assert call("/api/lists/add", {"collection": bad})[0] == 400
@@ -760,6 +762,102 @@ def test_dashboards_starting_together_share_one_access_key(tmp_path, monkeypatch
     assert not errors and len(keys) == 6 and len(set(keys)) == 1
     assert oct(os.stat(path).st_mode & 0o777) == "0o600"
     assert sorted(os.listdir(tmp_path / "data")) == ["web.json"]   # no half-made files left beside it
+
+
+@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGINT])
+def test_stopping_while_a_worker_starts(monkeypatch, signum):
+    """A fast request can finish before Thread.start returns. A stop at that point used to return the
+    connection slot twice and leave the dashboard waiting for the next request."""
+    original = {signal.SIGTERM: signal.SIG_DFL, signal.SIGINT: signal.default_int_handler}
+    handlers, finished = original.copy(), []
+
+    def install(sig, handler):
+        previous = handlers[sig]
+        handlers[sig] = handler
+        return previous
+
+    def start(worker):
+        worker.run()  # finish the request, then deliver the signal before returning to the server
+        handlers[signum](signum, None)
+        finished.append(True)
+
+    with web.DashboardServer(("127.0.0.1", 0), lambda *args: None) as httpd:
+        monkeypatch.setattr(web, "make_server", lambda *args: httpd)
+        monkeypatch.setattr(web.signal, "signal", install)
+        monkeypatch.setattr(threading.Thread, "start", start)
+        # Fail immediately if socketserver swallows the stop as a request error.
+        monkeypatch.setattr(httpd, "handle_error", lambda *args: pytest.fail(str(sys.exc_info()[1])))
+        monkeypatch.setattr(httpd, "handle_timeout", lambda: pytest.fail("still accepting connections"))
+        socket.create_connection(httpd.server_address, timeout=2).close()
+        web.serve(demo=True)
+        assert finished == [True]
+        assert handlers == original
+
+
+def test_a_failed_thread_start_returns_its_slot(monkeypatch):
+    def fail(worker):
+        raise RuntimeError("cannot start thread")
+
+    errors = []
+    with web.DashboardServer(("127.0.0.1", 0), web.Handler) as httpd:
+        monkeypatch.setattr(threading.Thread, "start", fail)
+        monkeypatch.setattr(httpd, "handle_error", lambda *args: errors.append(str(sys.exc_info()[1])))
+        socket.create_connection(httpd.server_address, timeout=2).close()
+        httpd.handle_request()
+        assert errors == ["cannot start thread"]
+        assert not httpd.open_connections
+
+
+def test_dashboard_waits_for_a_confirmed_restore_during_shutdown():
+    started, finished = threading.Event(), threading.Event()
+
+    def restore(request, address, server):
+        with server.restore_slot(True):
+            started.set()
+            time.sleep(1.2)  # longer than the idle connection grace period
+            finished.set()
+
+    with web.DashboardServer(("127.0.0.1", 0), restore) as httpd:
+        with socket.create_connection(httpd.server_address, timeout=2):
+            httpd.handle_request()
+            assert started.wait(2)
+            httpd.server_close()
+            assert finished.is_set()
+            with pytest.raises(web.Problem, match="stopping"), httpd.restore_slot(True):
+                pytest.fail("A new restore started during shutdown")
+
+
+def test_shutdown_wakes_an_idle_connection():
+    done = threading.Event()
+
+    def read(request, address, server):
+        request.settimeout(5)
+        if request.recv(1) == b"":
+            done.set()
+
+    with web.DashboardServer(("127.0.0.1", 0), read) as httpd:
+        with socket.create_connection(httpd.server_address, timeout=2):
+            httpd.handle_request()
+            httpd.server_close()
+            assert done.is_set()
+
+
+def test_shutdown_does_not_wait_forever_for_a_slow_request():
+    release, done = threading.Event(), threading.Event()
+
+    def slow(request, address, server):
+        release.wait(5)  # let a broken shutdown return so the test can fail
+        done.set()
+
+    with web.DashboardServer(("127.0.0.1", 0), slow) as httpd:
+        with socket.create_connection(httpd.server_address, timeout=2):
+            try:
+                httpd.handle_request()
+                httpd.server_close()
+                assert not done.is_set()
+            finally:
+                release.set()
+            assert done.wait(2)
 
 
 @pytest.mark.skipif(not hasattr(signal, "SIGTERM") or os.name == "nt", reason="needs SIGTERM")

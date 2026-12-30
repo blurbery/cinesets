@@ -16,6 +16,10 @@ LIST_TTL = 3 * 3600
 SLUG = re.compile(r"^[A-Za-z0-9_.-]{1,80}/[A-Za-z0-9_.-]{1,120}\Z")
 
 
+class ListUnavailable(RuntimeError):
+    """A missing, private or unusable list. Other lists may still be readable."""
+
+
 def slug_of(text):
     """'user/list' from what people paste: the slug itself, or a list's address on mdblist.com. None if it is neither."""
     text = str(text or "").strip()
@@ -46,12 +50,24 @@ def _wait(r, attempt):
     return 20 * (attempt + 1)
 
 
-def _rows(r):
-    """The rows of a list from mdblist's answer, or ValueError if it isn't a list of rows."""
-    rows = r.json()
-    if not isinstance(rows, list) or not all(isinstance(x, dict) for x in rows):
+def valid_row(row):
+    if not isinstance(row, dict) or row.get("mediatype") not in ("movie", "show", "episode", "season"):
+        return False
+    fields = ("id", "tvdbid") if row["mediatype"] != "movie" else ("id",)
+    imdb = row.get("imdb_id")
+    if isinstance(imdb, str) and re.fullmatch(r"tt[0-9]+", imdb):
+        return True
+    return any(re.fullmatch(r"[1-9][0-9]*", str(row.get(k))) for k in fields)
+
+
+def usable_rows(rows):
+    """Ignore recognizable unsupported media, but never accept a truncated or malformed list."""
+    if not isinstance(rows, list) or not all(valid_row(x) for x in rows):
         raise ValueError("unexpected response")
-    return rows
+    supported = [x for x in rows if x["mediatype"] in ("movie", "show")]
+    if rows and not supported:
+        raise ValueError("no supported titles")
+    return supported
 
 
 def fetch_list(slug, data_dir, patient=True):
@@ -65,8 +81,15 @@ def fetch_list(slug, data_dir, patient=True):
     cached = load_json(path, None)
     if cached is None:  # saved by CineSets 1.6 or older under the old name; replaced by the next copy
         cached = load_json(os.path.join(data_dir, "lists", slug.replace("/", "__") + ".json"), None)
-    if not (isinstance(cached, dict) and isinstance(cached.get("rows"), list) and isinstance(cached.get("at"), (int, float))):
-        cached = None  # a copy that can't be read is the same as none
+    if isinstance(cached, dict) and isinstance(cached.get("at"), (int, float)):
+        try:
+            cached["rows"] = usable_rows(cached.get("rows"))
+        except ValueError:
+            cached = None
+        if cached and not cached["rows"]:
+            cached = None
+    else:
+        cached = None
     if cached and time.time() - cached["at"] < LIST_TTL:
         return cached["rows"]
     patient = patient and not _impatient
@@ -84,7 +107,7 @@ def fetch_list(slug, data_dir, patient=True):
             _impatient = True
             print("   mdblist is still asking CineSets to slow down, so the rest of this run tries each list once")
         if status == 200:
-            rows = _rows(r)
+            rows = usable_rows(r.json())
             if rows:
                 save_json(path, {"at": time.time(), "rows": rows})
             if rows or not cached:
@@ -99,7 +122,9 @@ def fetch_list(slug, data_dir, patient=True):
     if cached:
         print(f"Warning: {slug}: {_stale(cached, path, problem, status)}")
         return cached["rows"]
-    raise RuntimeError(f"mdblist {slug}: {problem}")
+    # Rate limits and connection failures can affect the entire provider. Don't try every list in turn.
+    error = ListUnavailable if status in (200, 403, 404, 410) else RuntimeError
+    raise error(f"mdblist {slug}: {problem}")
 
 
 def _stale(cached, path, problem, status):

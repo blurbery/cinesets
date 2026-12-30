@@ -169,7 +169,7 @@ class Answer:
         self.status_code, self.headers = status, headers or {}
 
     def json(self):
-        return {"parts": []}
+        return {"parts": [{"id": 42, "title": "New Film", "release_date": "2026-01-02"}]}
 
 
 @pytest.mark.parametrize("status, headers", [(429, {"Retry-After": "Wed, 21 Oct 2026 07:28:00 GMT"}), (503, {})])
@@ -188,7 +188,7 @@ def test_tmdb_answers_after_a_slow_down(monkeypatch):
     monkeypatch.setattr(tmdb.time, "sleep", lambda s: None)
     client = cf.TMDB("0123abcd")
     monkeypatch.setattr(client.session, "get", lambda *a, **k: answers.pop(0))
-    assert client.collection(1) == {} and not answers
+    assert client.collection(1) == {42: ("New Film", "2026-01-02")} and not answers
 
 
 def test_retry_after_reads_seconds_and_caps_them():

@@ -53,6 +53,8 @@
   const SIZE_SETTING = { title: "title_size", label: "label_size" };
   const SIZE_STEP = 0.05;
   const ICON = {
+    earlier: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 6l-6 6 6 6" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+    later: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>',
     chevron: '<svg class="chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>',
     x: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>',
   };
@@ -131,11 +133,13 @@
     saved: { posters: null, collections: null, picks: new Set(), version: null, limits: null },
     posters: null,
     picks: new Set(),
+    subs: null,        // the sections whose later additions are turned on too (see subsOf)
+    library: null,     // when the library was last read, and its size
     limits: null,
     lpSearch: "",
     lpOpen: new Set(),
     lpSearchClosed: new Set(),
-    nc: { checked: null, accent: null, typeTouched: false },
+    nc: { checked: null, texts: [], rev: 0, accent: null, typeTouched: false },
     selected: null,
     mode: "section",
     editSec: null,
@@ -144,6 +148,7 @@
     listClosed: new Set(),
     tab: "design",
     colSearch: "",
+    colFilter: "all",
     listSearch: "",
     colOpen: new Set(),
     colSearchClosed: new Set(),
@@ -152,6 +157,7 @@
     saving: false,
     textDraft: null,
     textBusy: false,
+    textSaving: null,  // the save of the words in progress
     artBusy: false,
     chooser: null,
     dragging: null,
@@ -720,9 +726,14 @@
     return a ? [a.start, a.end] : ["#0a84ff", "#5e5ce6"];
   }
 
+  /** The words being typed for a poster and not saved yet, or null. */
+  const draftFor = (key) => (S.textDraft && S.textDraft.key === key ? S.textDraft.text : null);
+
+  /** What a preview is drawn from, unsaved words included: the same hash means the same picture. */
   function hashFor(key) {
     const c = S.byKey.get(key);
-    return stable([effective(key), c ? c.artwork : null, c ? c.text || null : null, S.artRev.get(key) || 0, S.font.rev]);
+    return stable([effective(key), c ? c.artwork : null, draftFor(key) || (c && c.text) || null, S.artRev.get(key) || 0, S.font.rev,
+      S.library ? S.library.built : 0]);
   }
   const snapshot = () => normalisePosters(S.posters);
 
@@ -742,36 +753,71 @@
     return picks;
   }
 
-  /** The shortest {sections, include, exclude} for a set of picks. Unknown keys from the saved file are kept. */
-  function buildCollections(picks) {
+  /**
+   * The sections picked as a whole, so collections added to them later are on too: {all, sections}. `all` covers
+   * sections that don't exist yet as well. Turning collections on one by one never adds to this.
+   */
+  function subsOf(col) {
+    const secs = (col || {}).sections;
+    return { all: secs === "all", sections: new Set(Array.isArray(secs) ? secs : []) };
+  }
+  const currentSubs = () => S.subs || subsOf(S.saved.collections);
+  const subscribed = (sec, subs = currentSubs()) => subs.all || subs.sections.has(sec);
+  const sameSubs = (a, b) => a.all === b.all && (a.all || setsEqual(a.sections, b.sections));
+
+  /**
+   * The sections a save would keep whole. One whose last collection has just been turned off no longer counts, and then
+   * "every section" means each of the others by name.
+   */
+  function keptSubs(picks, subs = currentSubs()) {
+    const before = derivePicks(S.saved.collections);
+    const emptied = new Set(S.sections.filter((sec) => !sec.collections.some((c) => picks.has(c.key))
+      && sec.collections.some((c) => before.has(c.key))).map((sec) => sec.key));
+    if (!emptied.size) return subs;
+    const chosen = subs.all ? S.sections.map((sec) => sec.key) : [...subs.sections];
+    return { all: false, sections: new Set(chosen.filter((k) => !emptied.has(k))) };
+  }
+
+  /**
+   * {sections, include, exclude} for a set of picks. Collections turned on one by one go in include and sections stay as
+   * they were chosen, so an update never turns on something nobody asked for. Unknown sections and keys from the saved
+   * file are kept.
+   */
+  function buildCollections(picks, subs = currentSubs()) {
     const savedC = S.saved.collections || {};
     const known = new Set(S.order);
-    const knownSecs = new Set(S.sections.map((s) => s.key));
-    const keepSecs = Array.isArray(savedC.sections) ? savedC.sections.filter((s) => !knownSecs.has(s)) : [];
-    const keepInc = (savedC.include || []).filter((k) => !known.has(k));
-    const keepExc = (savedC.exclude || []).filter((k) => !known.has(k));
-    const sections = [];
-    const include = [];
-    const exclude = [];
-    let allIn = true;
+    const kept = keptSubs(picks, subs);
+    const include = (savedC.include || []).filter((k) => !known.has(k) || picks.has(k));
+    const exclude = (savedC.exclude || []).filter((k) => !known.has(k) || !picks.has(k));
     for (const sec of S.sections) {
-      const keys = sec.collections.map((c) => c.key);
-      if (!keys.length) continue;
-      const picked = keys.filter((k) => picks.has(k));
-      const unpicked = keys.length - picked.length;
-      if (picked.length && unpicked < picked.length) {
-        sections.push(sec.key);
-        exclude.push(...keys.filter((k) => !picks.has(k)));
-      } else {
-        allIn = false;
-        include.push(...picked);
+      for (const c of sec.collections) {
+        const whole = subscribed(sec.key, kept);
+        const list = picks.has(c.key) ? (whole ? null : include) : (whole ? exclude : null);
+        if (list && !list.includes(c.key)) list.push(c.key);
       }
     }
-    return {
-      sections: allIn ? "all" : sections.concat(keepSecs),
-      include: include.concat(keepInc),
-      exclude: exclude.concat(keepExc),
-    };
+    return { sections: kept.all ? "all" : [...kept.sections], include, exclude };
+  }
+
+  const byName = () => new Set(S.sections.filter((sec) => sec.collections.some((c) => S.picks.has(c.key))).map((sec) => sec.key));
+
+  /** Whether collections added to a section later are turned on too. */
+  function setSubscribed(sec, on) {
+    const now = currentSubs();
+    if (now.all && on) return;
+    const next = now.all ? byName() : new Set(now.sections);  // out of "every section" means the others by name
+    if (on) next.add(sec);
+    else next.delete(sec);
+    S.subs = { all: false, sections: next };
+    syncLists();
+    syncDirty();
+  }
+
+  /** Whether everything an update adds is turned on, new sections included. */
+  function setSubscribedAll(on) {
+    S.subs = on ? { all: true, sections: new Set() } : { all: false, sections: byName() };
+    syncLists();
+    syncDirty();
   }
 
   function setPicked(keys, on) {
@@ -891,9 +937,54 @@
   }
 
   const matches = (c, q) => !q || c.name.toLowerCase().includes(q) || c.key.toLowerCase().includes(q);
-  function matchKeys(query) {
-    const q = query.trim().toLowerCase();
-    return S.order.filter((k) => matches(S.byKey.get(k), q));
+
+  // ---- the Collections tab's Show menu. How a collection went comes from the last apply (`latest`)
+  const wentAs = (c, ...states) => !!c.latest && states.includes(c.latest.status);
+  const FILTERS = {
+    all: ["Every collection", () => true],
+    server: ["On server", (c) => !!c.on_server],
+    below: ["Below minimum", (c) => wentAs(c, "below")],
+    attention: ["Needs attention", (c) => wentAs(c, "blocked", "failed")],
+    season: ["Out of season", (c) => !!c.season && !c.season.now],
+    custom: ["Custom", (c) => !!c.custom],
+  };
+  const colFiltering = () => !!S.colSearch.trim() || S.colFilter !== "all";
+  const colMatches = (c) => matches(c, S.colSearch.trim().toLowerCase()) && FILTERS[S.colFilter][1](c);
+  const matchKeys = () => S.order.filter((k) => colMatches(S.byKey.get(k)));
+
+  function syncFilter() {
+    const sel = $("col-filter");
+    if (!sel.options.length) for (const k of Object.keys(FILTERS)) sel.append(el("option", { value: k }));
+    for (const o of sel.options) {
+      const [name, test] = FILTERS[o.value];
+      const text = `${name} (${S.order.filter((k) => test(S.byKey.get(k))).length})`;
+      if (o.textContent !== text) o.textContent = text;
+    }
+    sel.value = S.colFilter;
+  }
+
+  /** "1 Oct", with the year when it isn't this one. */
+  function dayText(iso) {
+    const [y, m, d] = String(iso).split("-").map(Number);
+    const opts = { day: "numeric", month: "short" };
+    if (y !== new Date().getFullYear()) opts.year = "numeric";
+    return new Date(y, m - 1, d).toLocaleDateString("en-AU", opts);
+  }
+
+  /** The small notes on a collection's row: its season, and anything the last apply had to say about it. */
+  function rowTags(c) {
+    const tags = [];
+    if (c.season) {
+      const when = `${dayText(c.season.from)} to ${dayText(c.season.to)}`;
+      tags.push(el("span", {
+        class: "mini-tag", text: c.season.now ? `In season until ${dayText(c.season.to)}` : `Next: ${when}`,
+        title: c.season.now ? `In season ${when}` : `Out of season. It's on your server from ${when}.`,
+      }));
+    }
+    const last = c.latest || {};
+    const said = { below: "Below minimum", blocked: "Blocked", failed: "Failed" }[last.status];
+    if (said) tags.push(el("span", { class: "mini-tag is-warn", text: said, title: `In the last apply${last.reason ? `: ${last.reason}` : ""}` }));
+    return tags;
   }
 
   // ------------------------------------------------------------------ Collections tab: cards with switches
@@ -921,11 +1012,16 @@
         el("span", { class: "sec-card-text" }, [el("span", { class: "sec-card-name", text: sec.name }), count]),
       ]);
       toggle.addEventListener("click", () => {
-        toggleOpen(!!S.colSearch.trim(), S.colOpen, S.colSearchClosed, sec.key, toggle.getAttribute("aria-expanded") === "true");
+        toggleOpen(colFiltering(), S.colOpen, S.colSearchClosed, sec.key, toggle.getAttribute("aria-expanded") === "true");
         syncLists();
       });
-      const sw = el("input", { class: "switch", type: "checkbox", role: "switch", "aria-label": `Every collection in ${sec.name}`, "aria-describedby": countId });
+      // a plain checkbox, which can say "partly on"; what pressing it does, and to how many, is written beside it
+      const swId = "cc-all-" + sec.key;
+      const sw = el("input", { class: "check", id: swId, type: "checkbox", "aria-labelledby": `${swId}-does ${swId}-name`, "aria-describedby": countId });
+      toggle.querySelector(".sec-card-name").id = `${swId}-name`;
       sw.addEventListener("change", () => setPicked(sec.collections.map((c) => c.key), sw.checked));
+      const does = el("span", { id: `${swId}-does` });
+      const every = el("label", { class: "sec-card-all", for: swId }, [does, sw]);
       const design = el("button", { class: "btn btn-small sec-card-design", type: "button", "aria-label": `Design this section: ${sec.name}` }, "Design this section");
       design.addEventListener("click", () => goSection(sec.key, true));
       const ul = el("ul", { class: "sec-card-list", id: listId });
@@ -933,6 +1029,7 @@
         const name = el("button", { class: "cc-name", type: "button", title: `Design ${c.name} (${c.key})` }, [
           el("span", { class: "cc-label", text: c.name }),
           c.streaming ? el("span", { class: "mini-tag", text: "Logo", title: "Streaming service poster" }) : null,
+          ...rowTags(c),
           el("span", { class: "cc-go", "aria-hidden": "true", text: "Design" }),
         ]);
         name.addEventListener("click", () => goPoster(c.key, true));
@@ -948,7 +1045,8 @@
           size = el("span", { class: "size-field" }, [el("label", { class: "size-label" }, [el("span", { text: "Up to" }), input]), reset]);
           S.ui.sizes.set(c.key, { input, reset });
         }
-        const li = el("li", { class: "cc-row" }, [name, size, csw]);
+        const inspect = S.info.can_apply && !S.library?.problem && control("Matches", () => inspectMatches(c.key), "btn-quiet rv-match");
+        const li = el("li", { class: "cc-row" }, [name, inspect, size, csw]);
         ul.append(li);
         S.ui.ccRows.set(c.key, { li, sw: csw });
       }
@@ -962,10 +1060,15 @@
         ]));
         S.ui.secSizes.set(sec.key, { input, clear });
       }
+      const later = el("input", { class: "check", type: "checkbox" });
+      later.addEventListener("change", () => setSubscribed(sec.key, later.checked));
+      ul.prepend(el("li", { class: "cc-row cc-later" }, [
+        el("label", { class: "check-field" }, [later, el("span", { text: `Also turn on collections added to ${sec.name} later` })]),
+      ]));
       if (!sec.collections.length) design.disabled = true;
-      const card = el("article", { class: "sec-card" }, [el("div", { class: "sec-card-head" }, [toggle, design, sw]), ul]);
+      const card = el("article", { class: "sec-card" }, [el("div", { class: "sec-card-head" }, [toggle, design, every]), ul]);
       box.append(card);
-      S.ui.cards.set(sec.key, { card, toggle, sw, count, ul });
+      S.ui.cards.set(sec.key, { card, toggle, sw, does, later, count, ul });
     }
   }
 
@@ -1078,10 +1181,11 @@
 
   function syncLists() {
     if (!S.posters) return;
-    const cq = S.colSearch.trim().toLowerCase();
+    const filtering = colFiltering();
+    const kept = keptSubs(S.picks);
     let total = 0;
     let pickedTotal = 0;
-    let colMatches = 0;
+    let shown = 0;
     for (const sec of S.sections) {
       const card = S.ui.cards.get(sec.key);
       let picked = 0;
@@ -1092,7 +1196,7 @@
         const row = S.ui.ccRows.get(c.key);
         if (row) {
           row.sw.checked = on;
-          const m = matches(c, cq);
+          const m = !filtering || colMatches(c);
           row.li.hidden = !m;
           if (m) cVisible++;
         }
@@ -1100,13 +1204,17 @@
       const n = sec.collections.length;
       total += n;
       pickedTotal += picked;
-      colMatches += cVisible;
+      shown += cVisible;
       if (card) {
         card.sw.checked = n > 0 && picked === n;
         card.sw.indeterminate = picked > 0 && picked < n;
         card.count.textContent = `${picked} of ${n} on`;
-        card.card.hidden = cq ? cVisible === 0 : false;
-        const open = cq ? !S.colSearchClosed.has(sec.key) : S.colOpen.has(sec.key);
+        const out = n - cVisible;  // the checkbox is for the whole section, so say when that reaches rows not shown
+        card.does.textContent = `Turn ${n > 0 && picked === n ? "off" : "on"} all ${n}${out ? `, including ${out} hidden` : ""}`;
+        card.later.checked = subscribed(sec.key, kept);
+        card.later.disabled = picked === 0 && !card.later.checked;
+        card.card.hidden = filtering ? cVisible === 0 : false;
+        const open = filtering ? !S.colSearchClosed.has(sec.key) : S.colOpen.has(sec.key);
         card.ul.hidden = !open;
         card.toggle.setAttribute("aria-expanded", String(open));
       }
@@ -1114,9 +1222,13 @@
     syncDesignList();
     syncListsPanel();
     $("col-count").textContent = `${pickedTotal} of ${total} on`;
-    $("all-on").textContent = cq ? "Turn matches on" : "Turn all on";
-    $("all-off").textContent = cq ? "Turn matches off" : "Turn all off";
-    $("col-empty").hidden = !cq || colMatches > 0;
+    const some = filtering ? `${shown} shown` : `all ${total}`;
+    $("all-on").textContent = `Turn on ${some}`;
+    $("all-off").textContent = `Turn off ${some}`;
+    $("all-on").disabled = $("all-off").disabled = !shown;
+    $("all-later").checked = kept.all;
+    $("col-empty").hidden = !filtering || shown > 0;
+    syncFilter();
     syncEditorPick();
   }
 
@@ -1186,6 +1298,7 @@
     ]);
     name.addEventListener("click", () => goPoster(c.key, true));
     const main = el("div", { class: "lr-main" }, [name]);
+    if (S.info.can_apply && !S.library?.problem) main.append(control("Matches", () => inspectMatches(c.key), "btn-quiet rv-match"));
     if (c.custom) {
       main.append(el("span", { class: "badge badge-yours", text: "Yours" }));
       const rm = el("button", { class: "btn btn-small btn-danger-text", type: "button", "aria-label": `Remove ${c.name}` }, "Remove");
@@ -1193,28 +1306,39 @@
       main.append(rm);
     }
     const row = el("li", { class: "lr-row" }, [main]);
-    const lists = el("div", { class: "lr-lists" });
-    row.append(lists);
     if (isFranchise(c)) {
-      lists.append(el("span", { class: "lr-fixed", text: `Fixed list of ${c.fixed_titles} ${c.kind === "show" ? "shows" : "films"}` }));
+      row.append(el("div", { class: "lr-lists" }, [el("span", { class: "lr-fixed", text: `Fixed list of ${c.fixed_titles} ${c.kind === "show" ? "shows" : "films"}` })]));
       return row;
     }
+    const lists = el("ol", { class: "lr-order", "aria-label": `Lists of ${c.name}, first priority first` });
+    const line = el("div", { class: "lr-lists" }, [lists]);
+    row.append(line);
     const added = new Set(c.added_lists || []);
+    const movable = c.movable_lists || [];
     const all = [];
     for (const s of (c.lists || []).concat(c.added_lists || [])) if (!all.includes(s)) all.push(s);
-    for (const slug of all) {
-      const chip = el("span", { class: "lchip" + (added.has(slug) ? " is-added" : "") }, [
+    all.forEach((slug, n) => {
+      const chip = el("li", { class: "lchip" + (added.has(slug) ? " is-added" : "") }, [
+        all.length > 1 ? el("span", { class: "lchip-n", title: `Priority ${n + 1} of ${all.length}` }, [el("span", { class: "vh", text: "Priority " }), String(n + 1)]) : null,
         el("a", { href: listUrl(slug), target: "_blank", rel: "noopener noreferrer", title: `Open ${slug} on MDBList`, text: slug }),
       ]);
-      if (c.custom || added.has(slug)) {
+      const at = movable.indexOf(slug);
+      if (at >= 0 && movable.length > 1) {
+        for (const [by, word] of [[-1, "earlier"], [1, "later"]]) {
+          const mv = el("button", { class: "lchip-x", type: "button", title: `Move ${word}`, "data-move": `${slug} ${word}`, "aria-label": `Move ${slug} ${word} in ${c.name}`, disabled: !movable[at + by] }, [svg(ICON[word])]);
+          mv.addEventListener("click", () => moveList(c, slug, by));
+          chip.append(mv);
+        }
+      }
+      if (at >= 0 && (c.custom || added.has(slug))) {
         const x = el("button", { class: "lchip-x", type: "button", title: "Remove this list", "aria-label": `Remove the list ${slug} from ${c.name}` }, [svg(ICON.x)]);
         x.addEventListener("click", () => removeList(c, slug));
         chip.append(x);
       }
       lists.append(chip);
-    }
+    });
     const addBtn = el("button", { class: "link-btn lr-add-btn", type: "button", "aria-expanded": "false", "aria-label": `Add a list to ${c.name}` }, "+ Add a list");
-    lists.append(addBtn);
+    line.append(addBtn);
     const addBox = buildAddBox(c);
     addBox.hidden = true;
     addBtn.addEventListener("click", () => {
@@ -1232,10 +1356,18 @@
     const add = el("button", { class: "btn btn-small btn-primary", type: "button", disabled: true }, "Add");
     const msg = el("p", { class: "lr-add-msg", role: "status" });
     let checked = null;
+    let rev = 0;  // goes up with every edit and check, so an answer to an earlier one is dropped
+    const idle = () => {
+      check.disabled = false;
+      check.classList.remove("is-busy");
+    };
     input.addEventListener("input", () => {
+      rev++;
       checked = null;
       add.disabled = true;
       msg.textContent = "";
+      msg.classList.remove("is-bad");
+      idle();
     });
     input.addEventListener("keydown", (e) => {
       if (e.key === "Enter") {
@@ -1253,19 +1385,22 @@
       check.disabled = true;
       check.classList.add("is-busy");
       msg.textContent = "Checking the list";
+      const mine = ++rev;
       try {
-        checked = await api("api/lists/check", { method: "POST", body: { list: text } });
+        const res = await api("api/lists/check", { method: "POST", body: { list: text } });
+        if (mine !== rev) return;
+        checked = res;
         msg.textContent = `${checked.list}: ${describeCheck(checked, c.kind)}`;
         if (inLibrary(checked, c.kind) === 0) msg.textContent += ` Adding it adds no ${kindWord(c.kind, 2)} to ${c.name} yet.`;
         add.disabled = false;
         add.focus();
       } catch (e) {
+        if (mine !== rev) return;
         checked = null;
         msg.classList.add("is-bad");
         msg.textContent = e.message;
       } finally {
-        check.disabled = false;
-        check.classList.remove("is-busy");
+        if (mine === rev) idle();
       }
     });
     add.addEventListener("click", async () => {
@@ -1274,7 +1409,9 @@
       add.classList.add("is-busy");
       try {
         await api("api/lists/add", { method: "POST", body: { key: c.key, lists: [checked.list] } });
-        toast(`Added ${checked.list} to ${c.name}. Saved to ${fileName()}; it's used on the next apply.`, "ok", 6000);
+        const slug = checked.list;
+        toast(`Added ${slug} to ${c.name}. Saved immediately to ${fileName()}; it's used on the next apply.`, "ok", 0,
+          { label: "Undo", run: () => removeList(c, slug, true) });
         await reloadCollections();
         focusListRow(c.key, "add");
       } catch (e) {
@@ -1288,10 +1425,53 @@
     return el("div", { class: "lr-add" }, [input, check, add, msg]);
   }
 
-  async function removeList(c, slug) {
+  /** Move one of a collection's lists earlier or later: the first ones' titles go in first when there isn't room for all. */
+  async function moveList(c, slug, by) {
+    const before = c.movable_lists;
+    const order = before.slice();
+    const at = order.indexOf(slug);
+    [order[at], order[at + by]] = [order[at + by], order[at]];
+    if (await sendOrder(c, order, before)) {
+      // only the last move can be undone: an earlier one's Undo would be about an order that has gone
+      for (const t of [...$("toasts").children]) if (t.dataset.msg.startsWith("Moved ") && t.dataset.msg.endsWith(` in ${c.name}. Saved immediately.`)) t.remove();
+      toast(`Moved ${slug} to ${at + by + 1} of ${order.length} in ${c.name}. Saved immediately.`, "ok", 0,
+        { label: "Undo", run: () => sendOrder(c, before, order).then((ok) => { if (ok) toast(`The lists in ${c.name} are back in their earlier order.`, "ok"); }) });
+      const word = by < 0 ? "earlier" : "later";
+      const row = S.ui.lpRows.get(c.key);
+      const moves = row ? [...row.li.querySelectorAll("[data-move]")].filter((b) => b.dataset.move.startsWith(`${slug} `) && !b.disabled) : [];
+      const btn = moves.find((b) => b.dataset.move.endsWith(word)) || moves[0];
+      if (btn && S.tab === "lists") btn.focus();  // the same list's button again, or the other one at either end
+    }
+  }
+
+  /** Save a collection's lists in this order, if they are still in the order the page last saw (`expected`). */
+  async function sendOrder(c, order, expected) {
+    for (const b of document.querySelectorAll("#lists-body [data-move]")) b.disabled = true;  // one move at a time
+    let ok = true;
+    try {
+      await api("api/lists/add", { method: "POST", body: { key: c.key, order, expected } });
+    } catch (e) {
+      fail(e, "Order not changed");
+      ok = false;
+    }
+    await reloadCollections();  // also after a failure: the lists may have changed elsewhere
+    const current = S.ui.lpRows?.get(c.key);
+    if (ok && S.info?.can_apply && !S.library?.problem && current) {
+      const result = el("p", { class: "hint", role: "status", text: "Checking the resulting membership…" });
+      current.li.append(result);
+      api("api/matches", { method: "POST", body: { key: c.key } }).then((data) => {
+        result.textContent = data.final + " titles · " + data.members.slice(0, 6).join(", ")
+          + (data.final > 6 ? " and " + (data.final - 6) + " more. Open Matches for the full list." : "");
+      }).catch(() => { result.textContent = "Order saved. Open Matches to check the titles again."; });
+    }
+    return ok;
+  }
+
+  async function removeList(c, slug, undoing) {
     try {
       await api("api/lists/remove", { method: "POST", body: { key: c.key, list: slug } });
-      toast(`Removed ${slug} from ${c.name}.`, "ok", 0, { label: "Undo", run: () => putListBack(c, slug) });
+      if (undoing) toast(`${slug} is out of ${c.name} again.`, "ok");
+      else toast(`Removed ${slug} from ${c.name}. Saved immediately.`, "ok", 0, { label: "Undo", run: () => putListBack(c, slug) });
       await reloadCollections();
       focusListRow(c.key, "add");
     } catch (e) {
@@ -1326,17 +1506,30 @@
       danger: true,
     });
     if (!ok) return;
+    const wasOn = S.picks.has(c.key);
     // focus goes to the next collection in its section afterwards, or the one before
     const keys = (S.secByKey.get(c.section) || { collections: [] }).collections.map((x) => x.key);
     const at = keys.indexOf(c.key);
     const next = keys[at + 1] || keys[at - 1] || null;
     try {
       const res = await api("api/lists/remove", { method: "POST", body: { key: c.key } });
-      toast(res.message || `Removed ${c.name}.`, "ok", 9000);
+      toast(res.message || `Removed ${c.name}.`, "ok", 12000, { label: "Undo", run: () => putCustomBack(c, wasOn) });
       await reloadCollections();
       focusListRow(next);
     } catch (e) {
       fail(e, "Not removed");
+    }
+  }
+
+  /** Undo Remove: the same collection again, still tied to the one on the server. */
+  async function putCustomBack(c, wasOn) {
+    try {
+      await api("api/lists/add", { method: "POST", body: { restore: c.key } });
+      toast(`${c.name} is back.`, "ok");
+      await reloadCollections(wasOn ? c.key : null);
+      focusListRow(c.key);
+    } catch (e) {
+      fail(e, "Not put back");
     }
   }
 
@@ -1362,6 +1555,43 @@
       ui.toggle.setAttribute("aria-expanded", String(open));
     }
     $("lists-empty").hidden = !q || shown > 0;
+  }
+
+  // ---- the library the counts and previews come from
+  function renderLibrary() {
+    const lib = S.library;
+    $("lib-row").hidden = !lib;
+    $("library-warning").hidden = !lib?.problem;
+    $("library-problem").textContent = lib?.problem || "";
+    $("library-retry").hidden = $("lib-refresh").hidden = !!lib?.restart;
+    if (!lib) return;
+    if (lib.problem) {
+      $("lib-status").textContent = "Previews, matching and runs are paused until the library is ready.";
+      return;
+    }
+    const hours = Math.max(0, (Date.now() / 1000 - Number(lib.built)) / 3600);
+    const ago = hours < 1 ? "less than an hour ago" : hours < 48 ? `${Math.round(hours)} ${Math.round(hours) === 1 ? "hour" : "hours"} ago` : `${Math.round(hours / 24)} days ago`;
+    $("lib-status").textContent = `Library last read ${ago}: ${Number(lib.titles).toLocaleString("en-AU")} titles.`;
+  }
+
+  async function refreshLibrary() {
+    const btn = $("lib-refresh");
+    $("library-retry").disabled = btn.disabled = true;
+    btn.classList.add("is-busy");
+    $("lib-status").textContent = "Reading the library from your server. A big one can take a few minutes.";
+    try {
+      const res = await api("api/library", { method: "POST", body: {} });
+      toast(res.message, "ok");
+      if (S.nc.checked) ncListsChanged();  // its counts came from the old library
+      await reloadCollections();
+    } catch (e) {
+      if (S.library?.problem && e.status) S.library.problem = e.message;
+      fail(e, "Library not refreshed");
+    } finally {
+      $("library-retry").disabled = btn.disabled = false;
+      btn.classList.remove("is-busy");
+      renderLibrary();
+    }
   }
 
   // ---- new collection from MDBList
@@ -1394,7 +1624,18 @@
   function syncNcAdd() {
     $("nc-add-list").disabled = $("nc-lists").children.length >= MAX_NEW_LISTS;
   }
+  /** The addresses typed for a new collection. */
+  const ncTexts = () => [...document.querySelectorAll("#nc-lists .nc-input")].map((i) => i.value.trim()).filter(Boolean);
+  function ncIdle() {
+    $("nc-check").disabled = false;
+    $("nc-check").classList.remove("is-busy");
+  }
+  /** The checked lists, if they are still the ones in the fields. */
+  const ncChecked = () => (S.nc.checked && S.nc.checked.length && same(S.nc.texts, ncTexts()) ? S.nc.checked : null);
+
   function ncListsChanged() {
+    S.nc.rev++;  // the answer to a check still on its way is about other lists now
+    ncIdle();
     if (!S.nc.checked) return;
     S.nc.checked = null;
     showNcResult([el("p", { text: "The lists changed. Check them again before you use them." })]);
@@ -1479,11 +1720,10 @@
   }
 
   async function ncCheck() {
-    const inputs = [...document.querySelectorAll("#nc-lists .nc-input")];
-    const texts = inputs.map((i) => i.value.trim()).filter(Boolean);
+    const texts = ncTexts();
     if (!texts.length) {
       showNcResult([el("p", { text: "Paste at least one list address." })]);
-      inputs[0].focus();
+      document.querySelectorAll("#nc-lists .nc-input")[0].focus();
       return;
     }
     const btn = $("nc-check");
@@ -1491,12 +1731,14 @@
     btn.classList.add("is-busy");
     $("nc-done").hidden = true;
     const results = [];
+    const rev = ++S.nc.rev;
     try {
       for (const t of texts) {
         try {
           results.push(await api("api/lists/check", { method: "POST", body: { list: t } }));
+          if (rev !== S.nc.rev) return;
         } catch (e) {
-          if (e.status === 401) return;
+          if (e.status === 401 || rev !== S.nc.rev) return;
           S.nc.checked = null;
           $("nc-create").disabled = true;
           syncNcWarn();
@@ -1505,10 +1747,10 @@
         }
       }
     } finally {
-      btn.disabled = false;
-      btn.classList.remove("is-busy");
+      if (rev === S.nc.rev) ncIdle();
     }
     S.nc.checked = results;
+    S.nc.texts = texts;
     const movies = results.reduce((n, r) => n + (Number(r.movies) || 0), 0);
     const shows = results.reduce((n, r) => n + (Number(r.shows) || 0), 0);
     const type = shows > movies ? "show" : movies > shows ? "movie" : results[0].type || "movie";
@@ -1551,7 +1793,8 @@
   }
 
   async function ncAddExisting() {
-    if (!S.nc.checked || !S.nc.checked.length) {
+    const checked = ncChecked();
+    if (!checked) {
       setExError("Check the lists first.");
       return;
     }
@@ -1562,7 +1805,7 @@
       $("nc-ex-select").focus();
       return;
     }
-    const lists = [...new Set(S.nc.checked.map((r) => r.list))];
+    const lists = [...new Set(checked.map((r) => r.list))];
     const btn = $("nc-ex-add");
     btn.disabled = true;
     btn.classList.add("is-busy");
@@ -1581,6 +1824,7 @@
 
   /** After a create or an add: say what happened, offer another (keeping section, accent, type and size) and Design it. */
   function showNcDone(text, key, againLabel) {
+    S.nc.rev++;
     S.nc.checked = null;
     $("nc-mode").hidden = true;
     $("nc-result").hidden = true;
@@ -1597,6 +1841,7 @@
   }
 
   function ncNext() {
+    ncListsChanged();
     $("nc-done").hidden = true;
     $("nc-lists").textContent = "";
     const first = ncRow();
@@ -1652,7 +1897,8 @@
 
   async function ncCreate(e) {
     e.preventDefault();
-    if (!S.nc.checked || !S.nc.checked.length) {
+    const checked = ncChecked();
+    if (!checked) {
       setNcError("Check the lists first.");
       return;
     }
@@ -1677,7 +1923,7 @@
       title: l2 ? `${l1}\n${l2}` : l1,
       type: (document.querySelector('input[name="nc-type"]:checked') || {}).value || "movie",
       accent: S.nc.accent,
-      lists: [...new Set(S.nc.checked.map((r) => r.list))],
+      lists: [...new Set(checked.map((r) => r.list))],
       limit,
     };
     const subtitle = $("nc-subtitle").value.trim();
@@ -1748,6 +1994,7 @@
     syncLists();
     syncSizes();
     syncDirty();
+    syncRunButtons();
     refreshScopeUI();
     fillExisting();
     schedulePreview(0);
@@ -2307,7 +2554,7 @@
       if (card.failedHash === hash) continue;
       card.el.classList.add("is-loading");
       return {
-        key: k, hash, posters: snapshot(), small: true,
+        key: k, hash, posters: snapshot(), text: draftFor(k), small: true,
         done: (image) => {
           storeTile(k, hash, image);
           card.el.classList.remove("is-loading");
@@ -2446,7 +2693,7 @@
     if (S.tab !== "design" || !S.selected || !S.posters || S.gated) return;
     const key = S.selected;
     const candidate = S.preview.candidate;
-    const text = activeTextDraft();
+    const text = draftFor(key);
     const hash = hashFor(key);
     const seq = ++S.preview.seq;
     if (!candidate && !text) {
@@ -2469,7 +2716,7 @@
   }
 
   function pump() {
-    if (lane.busy || S.gated || S.offline.on) return;
+    if (lane.busy || S.gated || S.offline.on || S.library?.problem) return;
     let job = null;
     if (lane.editor) {
       job = lane.editor;
@@ -2599,7 +2846,6 @@
     return parts.length > 2 ? parts[0] + "\n" + parts.slice(1).join(" ") : parts.join("\n");
   }
   const readText = () => ({ label: $("tx-label").value, title: oneBreak($("tx-title").value), subtitle: $("tx-subtitle").value });
-  const activeTextDraft = () => (S.textDraft && S.textDraft.key === S.selected ? S.textDraft.text : null);
 
   function setTextError(msg) {
     $("tx-error").hidden = !msg;
@@ -2633,7 +2879,7 @@
   function syncTextButtons() {
     const c = S.byKey.get(S.selected);
     if (!c) return;
-    const dirty = !!activeTextDraft();
+    const dirty = !!draftFor(S.selected);
     $("tx-save").disabled = !dirty || !!S.textBusy;
     $("tx-revert").hidden = !dirty;
     $("tx-reset").hidden = !(Array.isArray(c.edited_text) && c.edited_text.length) || !!c.custom;
@@ -2651,7 +2897,8 @@
       ta.selectionStart = ta.selectionEnd = Math.min(pos, cleaned.length);
     }
     const text = readText();
-    S.textDraft = same(text, textOf(c)) ? null : { key: c.key, text };
+    // while a save is on its way the saved words are about to change, so typing always counts as a draft until it's back
+    S.textDraft = !S.textBusy && same(text, textOf(c)) ? null : { key: c.key, text };
     setTextError("");
     syncTextButtons();
     syncDirty();
@@ -2664,8 +2911,28 @@
     if (S.tab !== "design" || $("text-panel").hidden) toast(`Words not saved: ${msg}`, "error");
   }
 
+  /** After the words were saved or reset (`sent` is the draft that was): keep anything typed since, or show what's saved. */
+  async function settleText(sent) {
+    if (S.textDraft === sent) S.textDraft = null;
+    await reloadCollections();
+    dropSameDraft();
+    if (!S.textDraft) refreshTextCard(true);
+  }
+
+  /** A draft that says the same as what's saved isn't one. */
+  function dropSameDraft() {
+    const c = S.textDraft && S.byKey.get(S.textDraft.key);
+    if (c && same(S.textDraft.text, textOf(c))) S.textDraft = null;
+  }
+
   /** Save the words typed in the Text card (for whichever poster they were typed for). Says whether they were saved. */
-  async function saveText() {
+  function saveText() {
+    const saving = sendText();
+    S.textSaving = saving;
+    return saving.finally(() => { if (S.textSaving === saving) S.textSaving = null; });
+  }
+
+  async function sendText() {
     const d = S.textDraft;
     const c = d && S.byKey.get(d.key);
     if (!c) return true;
@@ -2684,10 +2951,8 @@
     $("tx-save").classList.add("is-busy");
     try {
       const res = await api("api/text", { method: "POST", body: { key: c.key, label: t.label.trim(), title, subtitle: t.subtitle.trim() } });
-      S.textDraft = null;
       toast(res.message || "Text saved.", "ok", 9000);
-      await reloadCollections();
-      refreshTextCard(true);
+      await settleText(d);
       return true;
     } catch (e) {
       if (e.status === 0 || e.status === 401) fail(e);
@@ -2695,6 +2960,7 @@
       return false;
     } finally {
       S.textBusy = false;
+      dropSameDraft();
       $("tx-save").classList.remove("is-busy");
       syncTextButtons();
       syncDirty();
@@ -2706,6 +2972,7 @@
    * are saved, dropped, or kept by staying here, as the person chooses. Resolves true when it's fine to move on.
    */
   async function leaveText(nextKey) {
+    if (S.textSaving) await S.textSaving;
     const d = S.textDraft;
     if (!d || (nextKey && d.key === nextKey)) return true;
     const c = S.byKey.get(d.key);
@@ -2720,7 +2987,7 @@
       ok: "Save words",
       alt: "Don't save",
     });
-    if (choice === "ok") return saveText();
+    if (choice === "ok") return (await saveText()) && (S.textDraft ? leaveText(nextKey) : true);  // typed more since
     if (choice !== "alt") return false;
     S.textDraft = null;
     refreshTextCard(true);
@@ -2734,20 +3001,20 @@
     if (!c) return;
     const before = textOf(c);
     const fields = (c.edited_text || []).filter((f) => has(before, f));
+    const d = S.textDraft;
     S.textBusy = true;
     syncTextButtons();
     try {
       const res = await api("api/text", { method: "POST", body: { key: c.key, reset: true } });
-      S.textDraft = null;
       toast(res.message || "Back to the usual words.", "ok", 10000,
         fields.length ? { label: "Undo", run: () => putTextBack(c.key, before, fields) } : null);
-      await reloadCollections();
-      refreshTextCard(true);
+      await settleText(d);
     } catch (e) {
       if (e.status === 0 || e.status === 401) fail(e);
       else setTextError(e.message);
     } finally {
       S.textBusy = false;
+      dropSameDraft();
       syncTextButtons();
       syncDirty();
     }
@@ -2760,8 +3027,7 @@
     try {
       const res = await api("api/text", { method: "POST", body });
       toast(res.message || "Your words are back.", "ok");
-      await reloadCollections();
-      if (key === S.selected) refreshTextCard(true);
+      await reloadCollections();  // shows them, unless something else is being typed
     } catch (e) {
       fail(e, "Words not put back");
     }
@@ -3140,8 +3406,13 @@
     try {
       res = await api("api/artwork?key=" + encodeURIComponent(key));
     } catch (e) {
-      if (S.chooser === ch) msg.textContent = "Couldn't load the artwork list.";
-      fail(e);
+      if (e.status === 0 || e.status === 401) fail(e);
+      if (S.chooser !== ch) return;
+      const again = el("button", { class: "btn btn-small", type: "button" }, "Try again");
+      again.addEventListener("click", openChooser);
+      msg.textContent = "";
+      msg.append(`Couldn't load the artwork list: ${e.message} `, again);
+      announce(`Couldn't load the artwork list: ${e.message}`);
       return;
     }
     if (S.chooser !== ch) return;
@@ -3293,9 +3564,10 @@
     const img = el("img", { alt: "", draggable: "false" });
     const ph = el("span", { class: "gcard-ph", "aria-hidden": "true", text: String(c.title || c.name).replace(/\n/g, " ") });
     const art = el("span", { class: "gcard-art" }, [img, ph, el("span", { class: "spinner", "aria-hidden": "true" })]);
-    const btn = el("button", { class: "gcard", type: "button", title: `Design ${c.name}` }, [art, el("span", { class: "gcard-name", text: c.name })]);
+    const caption = el("span", { class: "gcard-name", text: c.name });
+    const btn = el("button", { class: "gcard", type: "button", title: `Design ${c.name}` }, [art, caption]);
     btn.addEventListener("click", () => goPoster(key, true));
-    return { key, el: btn, img, art, visible: false, shownHash: null, failedHash: null, fail: null };
+    return { key, el: btn, img, art, ph, caption, visible: false, shownHash: null, failedHash: null, fail: null };
   }
 
   function buildGrid() {
@@ -3318,6 +3590,11 @@
         S.grid.cards.set(k, card);
         S.grid.byEl.set(card.el, card);
         S.grid.observer.observe(card.el);
+      } else {  // it may have been renamed since
+        const c = S.byKey.get(k);
+        card.caption.textContent = c.name;
+        card.ph.textContent = String(c.title || c.name).replace(/\n/g, " ");
+        card.el.title = `Design ${c.name}`;
       }
       grid.append(card.el);
     }
@@ -3398,7 +3675,7 @@
       if (card.failedHash === hash) continue;
       card.el.classList.add("is-loading");
       return {
-        key, hash, posters: snapshot(), small: true,
+        key, hash, posters: snapshot(), text: draftFor(key), small: true,
         done: (res) => gridDone(card, key, hash, res),
         fail: (e) => gridFail(card, hash, e),
       };
@@ -3438,6 +3715,7 @@
     S.saved.picks = derivePicks(S.saved.collections);
     S.saved.version = settings && settings.version !== undefined ? settings.version : null;
     S.saved.limits = normaliseLimits(settings && settings.limits);
+    if (settings && settings.restart) toast(settings.restart, "error");
     S.tmdb = (settings && settings.tmdb) || { set: false, from_env: false, credit: "" };
     renderTmdb();
   }
@@ -3538,6 +3816,7 @@
       sections: !same(now.sections, S.saved.posters.sections),
       overrides: !same(now.overrides, S.saved.posters.overrides),
       picks: !setsEqual(S.picks, S.saved.picks),
+      later: !sameSubs(currentSubs(), subsOf(S.saved.collections)),
       limits: !same(normaliseLimits(S.limits), S.saved.limits),
     };
   }
@@ -3553,6 +3832,7 @@
     if (d.sections) parts.push("section designs");
     if (d.overrides) parts.push("collection designs");
     if (d.picks) parts.push("collections on or off");
+    if (d.later) parts.push("which later additions are turned on");
     if (d.limits) parts.push("collection sizes");
     S.dirty = parts.length > 0;
     const draft = S.textDraft && S.byKey.get(S.textDraft.key);
@@ -3597,10 +3877,11 @@
     const sentPosters = normalisePosters(S.posters);
     const sentPicks = new Set(S.picks);
     const sentLimits = normaliseLimits(S.limits);
-    const picksChanged = !setsEqual(sentPicks, S.saved.picks);
+    const sentSubs = currentSubs();
+    const picksChanged = !setsEqual(sentPicks, S.saved.picks) || !sameSubs(sentSubs, subsOf(S.saved.collections));
     const body = {
       posters: sentPosters,
-      collections: picksChanged ? buildCollections(sentPicks) : clone(S.saved.collections),
+      collections: picksChanged ? buildCollections(sentPicks, sentSubs) : clone(S.saved.collections),
       limits: sentLimits,
       version: S.saved.version,
     };
@@ -3618,12 +3899,13 @@
         fresh = await api("api/settings");
       } catch (_) { /* fall back to what was sent */ }
       const untouched = same(normalisePosters(S.posters), sentPosters) && setsEqual(S.picks, sentPicks)
-        && same(normaliseLimits(S.limits), sentLimits);
+        && sameSubs(currentSubs(), sentSubs) && same(normaliseLimits(S.limits), sentLimits);
       adoptSaved(fresh || { posters: body.posters, collections: body.collections, limits: body.limits, version: res.version });
       if (!S.saved.version && res.version) S.saved.version = res.version;
       if (untouched) {
         S.posters = clone(S.saved.posters);
         S.picks = new Set(S.saved.picks);
+        S.subs = subsOf(S.saved.collections);
         S.limits = clone(S.saved.limits);
         S.history.base = snapshot();  // the server's tidy copy of the same design is not a step to undo
       }
@@ -3654,6 +3936,7 @@
     if (!ok) return;
     S.posters = clone(S.saved.posters);
     S.picks = new Set(S.saved.picks);
+    S.subs = subsOf(S.saved.collections);
     S.limits = clone(S.saved.limits);
     if (S.textDraft) {
       S.textDraft = null;
@@ -3674,11 +3957,12 @@
   function syncRunButtons() {
     const can = !!S.info && S.info.can_apply !== false;
     const running = S.run.running;
-    const why = !can ? "Demo mode: running CineSets is switched off" : running ? "A run is in progress" : "";
+    const why = !can ? "Demo mode: running CineSets is switched off" : running ? "A run is in progress" : S.library?.problem || "";
     for (const id of ["plan-btn", "apply-btn", "m-apply"]) {
-      $(id).disabled = !can || running;
-      $(id).title = why || (id === "plan-btn" ? "See what would change, without changing anything" : `Create and update collections on ${serverName()}`);
+      $(id).disabled = !!why;
+      $(id).title = why || (id === "plan-btn" ? "See what would change, without changing anything" : `Review changes to ${serverName()}`);
     }
+    $("history-btn").disabled = $("checks-btn").disabled = !can;
     $("run-wrap").title = why;
     refreshArtworkPanel();
   }
@@ -3779,6 +4063,7 @@
     S.run.stopped = r.stopped || null;
     showRunStatus();
     if (was && !S.run.running) {
+      if (S.run.command === "apply") reloadCollections();
       const out = runOutcome();
       const said = S.run.summary ? `: ${S.run.summary}` : "";
       if (out.bad) toast(out.text, "error", 0, { label: "Show the log", run: () => showLog(true) });
@@ -3803,31 +4088,297 @@
     if (S.run.running && !S.gated) S.run.timer = setTimeout(pollRun, POLL_MS);
   }
 
-  async function startRun(command) {
-    if (S.run.running) return;
-    if (command === "apply") {
-      if (unsaved()) {
-        const choice = await confirmDialog({
-          title: "Save, then apply?",
-          text: "Apply uses your saved settings, and you have unsaved changes. Save them first to include them, or apply "
-            + `what's saved now. Either way, this creates and updates collections on ${serverName()}.`,
-          ok: "Save and apply",
-          alt: "Apply without saving",
-        });
-        if (!choice || (choice === "ok" && !(await save()))) return;
-      } else {
-        const ok = await confirmDialog({
-          title: `Apply to ${serverName()}?`,
-          text: `This creates and updates collections on ${serverName()} with your saved settings.`,
-          ok: "Apply",
-        });
-        if (!ok) return;
-      }
-    } else if (unsaved()) {
-      toast("The dry run uses your saved settings. Unsaved changes aren't included.");
+  // Reviews and history share one keyboard-accessible dialog. Discard responses for a view the user left.
+  let panelId = 0;
+  function panel(title, subtitle) {
+    const d = $("inspector");
+    const id = ++panelId;
+    const body = $("inspector-body"), foot = $("inspector-actions");
+    $("inspector-title").textContent = title;
+    $("inspector-summary").classList.remove("is-problem");
+    $("inspector-summary").textContent = subtitle || "";
+    body.replaceChildren();
+    foot.replaceChildren();
+    if (!d.open) d.showModal();
+    body.scrollTop = 0;
+    return { body, foot, live: () => d.open && id === panelId };
+  }
+
+  function control(text, action, classes = "") {
+    const b = el("button", { class: "btn btn-small " + classes, type: "button", text });
+    b.addEventListener("click", async () => {
+      if (b.disabled) return;
+      b.disabled = true;
+      try { await action(); }
+      catch (e) { panelError(e); }
+      finally { b.disabled = false; }
+    });
+    return b;
+  }
+
+  function panelError(error) {
+    if (!$("inspector").open) return fail(error, "Couldn't finish");
+    $("inspector-summary").textContent = error.message || "Something went wrong. Try again.";
+    $("inspector-summary").classList.add("is-problem");
+  }
+
+  function when(at) {
+    return at ? new Date(at * 1000).toLocaleString() : "No successful read";
+  }
+
+  function sourcesText(rows) {
+    return (rows || []).map((s) => s.name + (s.at ? " · Saved " + when(s.at) : "")
+      + (s.stale ? (s.at ? " · Stale copy" : " · No recent read") : "")).join(" / ");
+  }
+
+  function membership(row) {
+    const block = el("div", { class: "rv-detail" });
+    if (row.reason) block.append(el("p", { text: row.reason }));
+    if (row.poster) block.append(el("p", { text: "Poster · " + row.poster }));
+    if (row.placement?.length) block.append(el("p", { text: "Restore to library · " + row.placement.join(", ") }));
+    if (row.after && row.after.length && row.status !== "deleted") {
+      block.append(el("p", { text: "Library · " + (row.move ? row.before.join(", ") + " → " : "") + row.after.join(", ") }));
     }
+    for (const [titles, label] of [[row.add, "Add"], [row.remove, "Remove"]]) {
+      if (titles && titles.length) block.append(el("p", { text: label + " · " + titles.join(", ") }));
+    }
+    if (row.sources) block.append(el("p", { class: "rv-caption", text: sourcesText(row.sources) }));
+    return block;
+  }
+
+  async function reviewChanges(scope) {
+    if (S.run.running) return;
+    if (unsaved()) {
+      const choice = await confirmDialog({ title: "Save before reviewing?",
+        text: "The review and Apply use saved settings. You have unsaved changes.",
+        ok: "Save and review", alt: "Use saved settings" });
+      if (!choice || (choice === "ok" && !(await save()))) return;
+    }
+    const keys = (scope || Array.from(S.saved.picks)).filter((k) => S.saved.picks.has(k));
+    const view = panel("Review changes", "Checking saved settings and library matches…");
+    if (!keys.length) {
+      $("inspector-summary").textContent = "Pick and save at least one collection first.";
+      return;
+    }
+    const rows = [];
+    let request = { keys }, page;
     try {
-      await api("api/run", { method: "POST", body: { command } });
+      do {
+        page = await api("api/review", { method: "POST", body: request });
+        if (!view.live()) return;
+        rows.push(...page.rows);
+        $("inspector-summary").textContent = "Checked " + rows.length + " of " + keys.length + " collections";
+        request = { keys: page.remaining, review: page.review };
+      } while (page.remaining.length);
+    } catch (e) { if (view.live()) panelError(e); return; }
+    const meta = $("inspector-summary");
+    const age = Math.max(0, Math.round((Date.now() / 1000 - page.built) / 60));
+    const ageText = age < 1 ? "just now" : age < 60 ? age + " min ago" : Math.floor(age / 60) + " h ago";
+    meta.textContent = page.server + " · " + page.libraries.join(", ") + " · Saved " + page.version.slice(0, 8)
+      + " · Indexed " + ageText + (unsaved() ? " · Unsaved changes excluded" : "");
+    if (!page.verified) {
+      meta.textContent = "Could not verify existing collections. Apply is paused. " + meta.textContent;
+      meta.classList.add("is-problem");
+    }
+    const labels = { deleted: "Delete", created: "Create", updated: "Update", unchanged: "Unchanged",
+      failed: "Failed", blocked: "Blocked", below: "Below minimum", unknown: "Unverified" };
+    const rank = (r) => r.status === "deleted" ? 0 : r.move ? 1
+      : ["blocked", "failed", "unknown", "updated", "created", "below", "unchanged"].indexOf(r.status) + 2;
+    rows.sort((a, b) => rank(a) - rank(b));
+    const selected = new Map();
+    const apply = control("Apply", async () => {
+      const selection = [...selected].filter(([, box]) => box.checked).map(([key]) => key);
+      const deletes = rows.filter((r) => selection.includes(r.key) && r.status === "deleted");
+      if (deletes.length && !(await confirmDialog({ title: "Remove seasonal collections?",
+        text: deletes.map((r) => r.name).join(", ") + ". Restoring creates new collection IDs.",
+        ok: "Delete and apply", danger: true }))) return;
+      $("inspector").close();
+      await startRun("apply", { review: page.review, keys: selection });
+    }, "btn-primary");
+    const update = () => {
+      const count = [...selected.values()].filter((box) => box.checked).length;
+      apply.textContent = count ? "Apply " + count + (count === 1 ? " change" : " changes") : "Nothing selected";
+      apply.disabled = !count;
+    };
+    const filter = el("select", { "aria-label": "Select changes to apply" }, [
+      el("option", { value: "all", text: "All reviewed changes" }),
+      el("option", { value: "none", text: "Clear selection" }),
+    ]);
+    const counts = new Map(), groups = new Set();
+    for (const row of rows) {
+      counts.set(row.status, (counts.get(row.status) || 0) + 1);
+      const can = page.verified && ["created", "updated", "deleted"].includes(row.status);
+      const box = el("input", { type: "checkbox", "aria-label": "Apply " + row.name, checked: can, disabled: !can });
+      if (can) {
+        selected.set(row.key, box);
+        box.addEventListener("change", update);
+        if (!groups.has(row.group)) {
+          groups.add(row.group);
+          filter.append(el("option", { value: row.group, text: row.section }));
+        }
+      }
+      const detail = membership(row);
+      detail.append(control("Matches", () => inspectMatches(row.key, keys)));
+      if (can) detail.append(control("Select only this", () => {
+        for (const b of selected.values()) b.checked = b === box;
+        update();
+      }));
+      const label = row.move ? "Move" : labels[row.status];
+      const count = row.add ? " +" + row.add.length + " / −" + row.remove.length : "";
+      const summary = el("summary", {}, [el("strong", { text: row.name }), " ",
+        el("span", { class: "rv-state rv-" + row.status, text: label + count })]);
+      view.body.append(el("div", { class: "rv-row" }, [box, el("details", {}, [summary, detail])]));
+    }
+    const total = [...counts].map(([key, n]) => labels[key] + " " + n).join(" · ");
+    view.body.prepend(el("p", { class: "rv-total", text: total }));
+    filter.addEventListener("change", () => {
+      for (const row of rows) if (selected.has(row.key)) {
+        selected.get(row.key).checked = filter.value === "all" || row.group === filter.value;
+      }
+      update();
+    });
+    if (selected.size) view.foot.append(filter, apply);
+    else view.foot.append(control("Check setup", showChecks), control("Close", () => $("inspector").close()));
+    update();
+  }
+
+  async function inspectMatches(key, back, action, item) {
+    const c = S.byKey.get(key);
+    const view = panel("Matches · " + c.name, "Reading sources and library titles…");
+    const again = (act, id) => inspectMatches(key, back, act, id);
+    const request = (body) => api("api/matches", { method: "POST", body: { key, ...body } });
+    view.foot.append(control("Review changes", () => reviewChanges(back || [key]), "btn-primary"));
+    let data;
+    try { data = await request({ action, item }); }
+    catch (e) { if (view.live()) panelError(e); return; }
+    if (!view.live()) return;
+    $("inspector-summary").textContent = data.source + " source titles · " + data.unique + " unique · " + data.matched
+      + " matched · " + data.outside + " outside library · " + data.excluded + " excluded · "
+      + (data.limit ? "Limit " + data.limit : "No limit") + " · Minimum " + data.need;
+    const rules = data.choices;
+    view.body.append(el("p", { class: "rv-total", text: data.final + " final titles" + (data.final < data.need ? " · Below minimum" : "") }),
+      el("p", { class: "rv-caption", text: sourcesText(data.sources) }),
+      el("details", { class: "rv-detail" }, [el("summary", { text: "Resulting membership" }), el("p", { text: data.members.join(", ") })]),
+      el("p", { class: "rv-caption", text: "Choices save immediately. Review changes before applying to the server." }));
+    if (c.fixed_titles) {
+      const strict = el("input", { type: "checkbox", checked: rules.strict });
+      strict.addEventListener("change", () => again("strict", strict.checked));
+      view.body.append(el("label", { class: "rv-tools" }, [strict, "Strict matching · Skip conflicting provider IDs"]));
+    }
+    const search = el("input", { type: "search", "aria-label": "Find a title to pin", placeholder: "Find a library title to pin" });
+    const found = el("div");
+    const find = control("Find title", async () => {
+      const term = search.value.trim();
+      if (!term) return;
+      const res = await request({ search: term });
+      if (term !== search.value.trim() || !view.live()) return;
+      found.replaceChildren(...res.results.map((r) => el("div", { class: "rv-tools" },
+        [el("span", { text: r.title }), control("Pin", () => again("pin", r.id))])));
+      if (!res.results.length) found.textContent = "No matching titles.";
+    });
+    search.addEventListener("keydown", (e) => { if (e.key === "Enter") find.click(); });
+    view.body.append(el("div", { class: "rv-tools" }, [search, find]), found);
+    const issue = (r) => !r.match || /different|Approximate|Conflicting/.test(r.method);
+    const groups = [data.rows.filter(issue), data.rows.filter((r) => !issue(r))];
+    groups.forEach((group, i) => {
+      if (!group.length) return;
+      view.body.append(el("h3", { text: (i ? "Library matches" : "Missing or uncertain") + " · " + group.length }));
+      let cursor = 0;
+      function more() {
+        for (const row of group.slice(cursor, cursor + 60)) {
+          const text = row.source && row.source !== row.title ? row.source + " → " + row.title : row.title;
+          const line = el("div", { class: "rv-tools" }, [el("span", {}, [text,
+            el("small", { text: row.method + " · " + row.reason })])]);
+          if (row.id) {
+            if (rules.pins.includes(row.id) || rules.exclude.includes(row.id)) line.append(control("Reset", () => again("reset", row.id)));
+            else line.append(control("Pin", () => again("pin", row.id)), control("Exclude", () => again("exclude", row.id)));
+          }
+          view.body.append(line);
+        }
+        cursor += 60;
+        if (cursor < group.length) {
+          const next = control("Show more", () => { next.remove(); more(); });
+          view.body.append(next);
+        }
+      }
+      more();
+    });
+  }
+
+  async function showChecks() {
+    const view = panel("Check setup", "Checking the connection, libraries and schedule…");
+    const { checks } = await api("api/check");
+    if (!view.live()) return;
+    $("inspector-summary").textContent = "Read-only checks · No collections changed";
+    for (const check of checks) view.body.append(el("div", { class: "rv-detail" },
+      [el("strong", { class: "rv-" + check.status, text: check.name + " · " + check.status }), el("p", { text: check.detail })]));
+    view.foot.append(control("Export check results", () => {
+      const report = { version: S.info.version, server: S.info.server,
+        checks: checks.map(({ name, status }) => ({ name, status })) };
+      const url = URL.createObjectURL(new Blob([JSON.stringify(report, null, 2)], { type: "application/json" }));
+      el("a", { href: url, download: "cinesets-check.json" }).click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }), control("Last run", showHistory));
+  }
+
+  async function showHistory() {
+    const view = panel("Last run", "Loading recent runs…");
+    view.foot.append(control("Check setup", showChecks));
+    const data = await api("api/history");
+    if (!view.live()) return;
+    $("inspector-summary").textContent = (data.success ? "Last successful Apply · " + when(data.success) : "No recent successful Apply")
+      + (data.next ? " · Next scheduled run " + when(data.next) : " · Manual or externally scheduled");
+    if (!data.runs.length) view.body.append(el("p", { text: "Your first Apply will appear here." }));
+    for (const [i, run] of data.runs.entries()) {
+      const row = el("details", { class: "rv-detail", open: i === 0 }, [el("summary", { text: when(run.at) + " · " + cap(run.command) }),
+        el("p", { class: run.ok ? "rv-ok" : "rv-failed", text: (run.stopped ? "Stopped early · " : "") + run.summary })]);
+      if (!S.library?.problem && run.command === "apply" && run.failed.length) row.append(control("Retry failed collections", () => reviewChanges(run.failed)));
+      for (const [key, r] of Object.entries(run.rows)) {
+        if (!["failed", "blocked", "unknown"].includes(r.status) && !r.sources?.some((s) => s.stale)) continue;
+        row.append(el("p", { text: (r.name || key) + " · " + (r.reason || r.status) }));
+        if (r.sources) row.append(el("small", { text: sourcesText(r.sources) }));
+      }
+      const sources = new Map();
+      for (const r of Object.values(run.rows)) for (const s of r.sources || []) sources.set(s.name, s);
+      if (sources.size) row.append(el("details", {}, [el("summary", { text: "Source freshness" }),
+        el("p", { text: sourcesText([...sources.values()]) })]));
+      view.body.append(row);
+    }
+    if (S.library?.problem) return;
+    if (data.restore.length) view.body.append(el("h3", { text: "Restore membership" }));
+    for (const snap of data.restore) view.body.append(el("div", { class: "rv-tools" }, [
+      el("span", {}, [snap.name, el("small", { text: when(snap.at) })]),
+      control("Preview restore", () => restorePreview(snap))]));
+  }
+
+  async function restorePreview(snap) {
+    const view = panel("Restore membership", snap.name);
+    view.foot.append(control("Back", showHistory));
+    const restore = (confirm, revision) => api("api/restore", {
+      method: "POST", body: { key: snap.key, token: snap.token, confirm, revision }
+    });
+    const changes = await restore(false);
+    if (!view.live()) return;
+    view.body.append(membership(changes));
+    if (changes.blocked) return;
+    view.body.append(el("p", { text: "This restores membership and placement. The next Apply follows your saved rules." }));
+    if (changes.deleted) view.body.append(el("p", { class: "rv-warning",
+      text: "The server will assign a new ID. Previous links, artwork and server-specific associations may be lost." }));
+    view.foot.append(control(changes.deleted ? "Recreate collection" : "Restore membership", async () => {
+      $("inspector-summary").textContent = "Restoring membership and checking the result…";
+      await restore(true, changes.revision);
+      if (view.live()) $("inspector").close();
+      toast("Membership restored.", "ok");
+      await reloadCollections();
+    }, "btn-primary"));
+  }
+
+  async function startRun(command, selection = {}) {
+    if (S.run.running) return;
+    if (command === "apply" && !selection.review) return reviewChanges();
+    if (command === "plan" && unsaved()) toast("The dry run uses saved settings. Unsaved changes are excluded.");
+    try {
+      await api("api/run", { method: "POST", body: { command, ...selection } });
       resetLog();
       Object.assign(S.run, { id: null, running: true, command, exit: null, problems: 0, summary: null, stopped: null });
       showRunStatus();
@@ -3845,6 +4396,8 @@
 
   // ------------------------------------------------------------------ start-up
   function setupData(cols) {
+    S.library = cols.library || null;
+    renderLibrary();
     S.sections = (cols.sections || []).map((sec) => ({ ...sec, collections: (sec.collections || []).slice() }));
     S.byKey.clear();
     S.secByKey.clear();
@@ -3905,6 +4458,7 @@
     adoptSaved(settings);
     S.posters = clone(S.saved.posters);
     S.picks = new Set(S.saved.picks);
+    S.subs = subsOf(S.saved.collections);
     S.limits = clone(S.saved.limits);
     S.cache.clear();
     S.tiles.clear();
@@ -3941,6 +4495,7 @@
     syncDirty();
     refreshScopeUI();
     historyReset();
+    if (S.loaded) syncRunButtons();
     if (S.tab === "grid") buildGrid();
   }
 
@@ -3998,7 +4553,7 @@
     $("boot").hidden = true;
     $("app").hidden = false;
     syncRunButtons();
-    showIntro();
+    if (!S.library?.problem) showIntro();
     try {
       const r = await api("api/run?since=0");
       applyRun(r);
@@ -4019,6 +4574,9 @@
     $("discard-btn").addEventListener("click", discard);
     $("plan-btn").addEventListener("click", () => startRun("plan"));
     $("apply-btn").addEventListener("click", () => startRun("apply"));
+    $("inspector-close").addEventListener("click", () => $("inspector").close());
+    $("history-btn").addEventListener("click", () => showHistory().catch(panelError));
+    $("checks-btn").addEventListener("click", () => showChecks().catch(panelError));
     $("log-btn").addEventListener("click", () => showLog($("runlog").hidden));
     $("runlog-close").addEventListener("click", () => showLog(false));
     $("conflict-reload").addEventListener("click", reloadSettings);
@@ -4050,6 +4608,15 @@
       S.colSearchClosed.clear();
       syncLists();
     });
+    $("col-filter").addEventListener("change", (e) => {
+      S.colFilter = e.target.value;
+      S.colSearchClosed.clear();
+      syncLists();
+      announce(`${matchKeys().length} shown`);
+    });
+    $("all-later").addEventListener("change", (e) => setSubscribedAll(e.target.checked));
+    $("lib-refresh").addEventListener("click", refreshLibrary);
+    $("library-retry").addEventListener("click", refreshLibrary);
     $("list-search").addEventListener("input", (e) => {
       if (S.mode === "section") {
         S.secSearch = e.target.value;
@@ -4119,8 +4686,8 @@
       $("nc-section-name").hidden = e.target.value !== "__new";
       if (e.target.value === "__new") $("nc-section-name").focus();
     });
-    $("all-on").addEventListener("click", () => setPicked(matchKeys(S.colSearch), true));
-    $("all-off").addEventListener("click", () => setPicked(matchKeys(S.colSearch), false));
+    $("all-on").addEventListener("click", () => setPicked(matchKeys(), true));
+    $("all-off").addEventListener("click", () => setPicked(matchKeys(), false));
     $("ed-picked").addEventListener("change", (e) => { if (S.selected) setPicked([S.selected], e.target.checked); });
 
     for (const r of document.querySelectorAll('input[name="mode"]')) {
@@ -4160,6 +4727,7 @@
     });
 
     document.addEventListener("keydown", (e) => {
+      if ($("inspector").open) return;
       const key = (e.key || "").toLowerCase();
       if ((e.metaKey || e.ctrlKey) && !e.altKey && key === "s") {
         if ($("app").hidden) return;

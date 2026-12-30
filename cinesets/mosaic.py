@@ -131,10 +131,11 @@ def fetch(tiles, spares, get):
     return out
 
 
-def tile_file(srv, folder, item, pause=0.0):
+def tile_file(srv, folder, item, pause=0.0, struggling=lambda e: None):
     """A title's own poster, downloaded once into `folder` about TILE_WIDTH wide, or None when it can't be had. Every
     pixel is read before it's kept, so a download cut off part way is never left on disk. `pause` follows each
-    download, to spare the server."""
+    download, to spare the server. An error that `struggling` says is the server's own trouble, not a missing poster, is
+    raised: a run stops for it (Engine.struggling), and a preview makes do."""
     if not SAFE_NAME.match(str(item)):
         return None
     path = os.path.join(folder, f"{item}.jpg")
@@ -153,6 +154,8 @@ def tile_file(srv, folder, item, pause=0.0):
         os.replace(part, path)
         return path
     except Exception as e:
+        if struggling(e):
+            raise
         print(f"   poster {item}: {e}; trying another title")
         return None
     finally:
@@ -186,7 +189,8 @@ class Grid:
             return False
         folder = os.path.join(self.engine.data, "tiles")
         pause = float(self.engine.cfg["write_pause"]) / 10
-        got = fetch(self.tiles, self.spares, lambda i: tile_file(self.engine.srv, folder, i, pause))
+        got = fetch(self.tiles, self.spares, lambda i: tile_file(self.engine.srv, folder, i, pause,
+                                                                  self.engine.struggling))
         if not got:
             self.missing = "not fetched"
             print(f"   {key}: not enough of its posters could be fetched for a mosaic, so its poster has one artwork "

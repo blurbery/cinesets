@@ -8,6 +8,7 @@ import contextlib
 import errno
 import hashlib
 import json
+import math
 import os
 import re
 import sys
@@ -94,6 +95,55 @@ def read_yaml(f, where="config.yml"):
     return raw
 
 
+# the scheduler's jobs when config.yml has no `schedule` at all
+DEFAULT_SCHEDULE = [
+    {"every_hours": 6, "only": "m-trending,s-trending"},
+    {"every_hours": 24, "group": "seasonal,charts"},
+    {"every_hours": 168, "all": True},
+]
+JOB_KEYS = {"every_hours", "only", "group", "all"}
+
+
+def names_in(text):
+    """The names in a comma-separated string, like the ones --only and --group take."""
+    return [name.strip() for name in text.split(",") if name.strip()]
+
+
+def schedule_jobs(cfg):
+    """The jobs in config.yml's `schedule`, checked, or the default ones when it has none. Only leaving `schedule` out
+    means the defaults: one that is there but empty stops here, as the defaults include a full apply."""
+    if "schedule" not in cfg:
+        return DEFAULT_SCHEDULE
+    jobs = cfg["schedule"]
+    if jobs is None or jobs == []:
+        raise SystemExit("schedule: there are no jobs in config.yml, so there is nothing to run. Add a job, take "
+                         "`schedule` out to use the default jobs, or stop the scheduler if you don't want one.")
+    if not isinstance(jobs, list):
+        raise SystemExit("schedule: must be a list of jobs (see config.example.yml)")
+    for job in jobs:
+        every = job.get("every_hours", 0) if isinstance(job, dict) else 0
+        try:
+            every = float(every)
+        except (TypeError, ValueError):
+            every = 0
+        if not (math.isfinite(every) and every > 0):
+            raise SystemExit(f"schedule: every job needs every_hours greater than 0: {job}")
+        unknown = set(job) - JOB_KEYS
+        if unknown:
+            raise SystemExit(f"schedule: unknown job settings {', '.join(sorted(map(str, unknown)))} in {job}. "
+                             "Use every_hours and only, group or all.")
+        filters = {"only", "group"}.intersection(job)
+        for field in filters:
+            if not isinstance(job[field], str) or not names_in(job[field]):
+                raise SystemExit(f"schedule: {field} needs a comma-separated string of names: {job}")
+        if filters and job.get("all", False) is not False:
+            raise SystemExit(f"schedule: remove all when using only or group: {job}")
+        if not filters and job.get("all") is not True:
+            raise SystemExit(f"schedule: use only or group to limit the job, or add all: true to update every "
+                             f"picked collection: {job}")
+    return jobs
+
+
 class Config(dict):
     def path(self, key):
         p = self[key]
@@ -125,7 +175,7 @@ def load(path=None):
     path = config_path(path)
     raw = {}
     if os.path.exists(path):
-        with open(path) as f:
+        with open(path, encoding="utf-8") as f:
             raw = read_yaml(f, os.path.basename(path))
         keep_private(path, raw)
     cfg = Config(_merge(DEFAULTS, raw))
@@ -146,6 +196,8 @@ def load(path=None):
         if t not in LIBRARY_TYPES:
             raise SystemExit(f"library {lib.get('name')!r}: type must be movie or show, not {lib.get('type')!r}")
         lib["type"] = LIBRARY_TYPES[t]
+        if isinstance(lib.get("name"), str):
+            lib["name"] = _whole_characters(lib["name"])
     from . import posters  # here, not at the top: posters reads ROOT from this module
     if not isinstance(cfg["posters"], dict):
         raise SystemExit("config.yml: posters must be a list of settings (see config.example.yml)")
@@ -155,6 +207,20 @@ def load(path=None):
     cfg["limits"] = check_limits(cfg["limits"])
     cfg["tmdb"] = check_tmdb(cfg["tmdb"])
     return cfg
+
+
+def _whole_characters(text):
+    """Setup in 2.0 and older wrote an emoji in a library's name as two halves (surrogates), which never matched the
+    server's name. Put them back together; any other text stays as it is."""
+    return re.sub("[\ud800-\udbff][\udc00-\udfff]",
+                  lambda m: m.group(0).encode("utf-16", "surrogatepass").decode("utf-16"), text)
+
+
+def yaml_text(value):
+    """`value` as quoted text for config.yml, which reads back exactly the same. Letters and emoji stay as they are:
+    JSON's way of escaping an emoji means something else in YAML. Only what YAML can't hold as it is gets escaped."""
+    return re.sub("[\x7f-\x9f\u2028\u2029\ufeff\ud800-\udfff\ufffe\uffff]", lambda m: f"\\u{ord(m.group(0)):04x}",
+                  json.dumps(value, ensure_ascii=False))
 
 
 def check_tmdb(raw):
@@ -174,7 +240,7 @@ def check_tmdb(raw):
 
 def tmdb_block(key):
     """The `tmdb` block for config.yml."""
-    return ("tmdb:\n  api_key: " + json.dumps(key) + "   # optional: keeps franchises up to date (see "
+    return ("tmdb:\n  api_key: " + yaml_text(key) + "   # optional: keeps franchises up to date (see "
             "config.example.yml)\n")
 
 
@@ -260,6 +326,10 @@ class Changed(RuntimeError):
     """config.yml changed since it was read (another dashboard tab, another person or a hand edit)."""
 
 
+class NotSaved(RuntimeError):
+    """The new settings couldn't be put into config.yml without changing something else, so it was left as it was."""
+
+
 def file_version(path):
     """A short fingerprint of config.yml as it is now, to notice changes made elsewhere."""
     with open(path, "rb") as f:
@@ -288,24 +358,86 @@ def _replace(path, text):
             os.remove(tmp)
 
 
+def _block_spans(text):
+    """{top-level key: (start, end)} for config.yml's blocks as YAML reads them, each whole lines from the key's line to
+    the last line of its value. Comments after a value belong to whatever comes next; a key given twice is the last
+    one, which is the one YAML uses."""
+    spans, depth, key, end = {}, 0, None, 0
+    for event in yaml.parse(text, Loader=yaml.SafeLoader):
+        if isinstance(event, yaml.events.CollectionStartEvent):
+            if depth == 0 and (not isinstance(event, yaml.events.MappingStartEvent) or event.flow_style):
+                return {}  # not a file of `key:` blocks, so there are no lines to swap
+            depth += 1
+            end = event.end_mark.index if event.flow_style else end
+        elif isinstance(event, yaml.events.CollectionEndEvent):
+            depth -= 1
+            if text[event.start_mark.index:event.end_mark.index] in ("]", "}"):  # others end where the next thing starts
+                end = event.end_mark.index
+        elif isinstance(event, (yaml.events.ScalarEvent, yaml.events.AliasEvent)):
+            if depth == 1 and key is None:
+                key = (getattr(event, "value", None), event.start_mark)
+                end = event.end_mark.index
+                continue
+            end = max(end, event.end_mark.index)
+        if depth == 1 and key is not None and not (isinstance(event, yaml.events.CollectionStartEvent)):
+            name, start = key
+            key = None
+            stop = start.index + len(text[start.index:end].rstrip())  # a block of text can run on over blank lines
+            newline = text.find("\n", stop)
+            if start.column == 0:
+                spans[name] = (start.index, len(text) if newline < 0 else newline + 1)
+    return spans
+
+
+def _swap_block(text, key, block):
+    """`text` with one top-level block replaced, or added at the end. Comments that start a line inside the old block
+    are kept, just above the new one."""
+    span = _block_spans(text).get(key)
+    if not span:
+        return (text.rstrip("\n") + "\n\n" + block) if text.strip() else block
+    notes = "".join(line.rstrip("\r\n") + "\n" for line in text[span[0]:span[1]].splitlines(True) if line.startswith("#"))
+    return text[:span[0]] + notes + block + text[span[1]:]
+
+
+def _check_swap(name, old, text, blocks):
+    """Stop with NotSaved unless `text` holds exactly the settings asked for, and everything else as it was."""
+    before = yaml.safe_load(old)
+    before = before if isinstance(before, dict) else {}
+    want = {key: yaml.safe_load(block)[key] for key, block in blocks.items()}
+    try:
+        after = yaml.safe_load(text)
+        after = after if isinstance(after, dict) else {}
+        wrong = [k for k in {**before, **want} if k not in after or after[k] != (want[k] if k in want else before[k])]
+        wrong += [k for k in after if k not in before and k not in want]
+    except yaml.YAMLError:  # an alias to something in the old block, say
+        wrong = list(blocks)
+    if wrong:
+        raise NotSaved(f"{name} is laid out in a way CineSets can't change safely, so it was left as it was. Not saved: "
+                       f"{', '.join(map(str, blocks))} (check {', '.join(map(str, wrong))} in the file). Edit it by "
+                       "hand, or give each setting its own lines as in config.example.yml.")
+
+
 def write_blocks(path, blocks, version=None, backup=False):
     """Put top-level blocks ({"posters": text, ...}, each `key:` and its indented lines) into config.yml in place of
     the old ones, keeping every other line and comment, or add them at the end. With `version`, stop with Changed if
-    the file is no longer the one that was read; with `backup`, keep the old file as config.yml.bak. Returns the new
+    the file is no longer the one that was read; with `backup`, keep the old file as config.yml.bak. The new text is
+    read back before the file is replaced: if it doesn't hold just the settings asked for, NotSaved. Returns the new
     version. The file holds the API key, so it stays readable by its owner only."""
     with open(path, "rb") as f:
         raw = f.read()
     old = text = raw.decode("utf-8")
+    name = os.path.basename(path)
     if version is not None and hashlib.sha1(raw).hexdigest()[:16] != version:
-        raise Changed(f"{os.path.basename(path)} has changed since it was loaded (in another tab, by someone else or "
+        raise Changed(f"{name} has changed since it was loaded (in another tab, by someone else or "
                       "by hand). Reload to see the changes, then make yours again.")
-    for key, block in blocks.items():
-        m = re.search(rf"^{re.escape(key)}:.*?(?=^\S|\Z)", text, flags=re.M | re.S)
-        if m:
-            gap = m.group(0)[len(m.group(0).rstrip("\n")) + 1:]  # keep the blank lines that followed the old block
-            text = text[:m.start()] + block + gap + text[m.end():]
-        else:
-            text = text.rstrip("\n") + "\n\n" + block
+    try:
+        for key, block in blocks.items():
+            text = _swap_block(text, key, block)
+        _check_swap(name, old, text, blocks)
+    except yaml.YAMLError as e:
+        line = getattr(getattr(e, "problem_mark", None), "line", None)
+        raise NotSaved(f"{name} isn't valid YAML" + (f" (line {line + 1})" if line is not None else "") +
+                       ", so nothing was saved. Fix it by hand first.")
     if backup:
         _replace(path + ".bak", old)
     _replace(path, text)
@@ -321,7 +453,7 @@ def collections_block(pick):
     """The `collections` block for config.yml from checked settings (check_pick): sections in one line, the keys
     one per line."""
     plain = lambda g: re.fullmatch(r"[a-z][a-z0-9_-]*", g) and g not in ("yes", "no", "on", "off", "true", "false", "null")
-    name = lambda g: g if plain(g) else json.dumps(g)  # quoted when YAML would read it as something else
+    name = lambda g: g if plain(g) else yaml_text(g)  # quoted when YAML would read it as something else
     sections = pick["sections"]
     lines = ["collections:", "  sections: " + ("all" if sections == "all" else "[" + ", ".join(map(name, sections)) + "]")]
     for field in ("include", "exclude"):

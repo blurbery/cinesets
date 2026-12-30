@@ -11,7 +11,7 @@ import time
 from cinesets import catalog
 from cinesets.engine import Engine
 from cinesets.store import save_json
-from conftest import FakeServer, seed_index
+from conftest import FakeServer, index_source, seed_index
 
 FRANCHISE = """collections:
   - key: m-bttf
@@ -161,6 +161,6 @@ def test_a_title_without_a_name_does_not_stop_the_run(make_cfg, monkeypatch, cap
     cfg = make_cfg("emby", PICKS)
     index = empty_index({"m1": {"n": None, "y": 2001, "b": True, "k": "movie"}})
     index["movie"]["imdb"]["tt1"] = "m1"
-    save_json(os.path.join(cfg.path("data_dir"), "index.json"), index)
+    save_json(os.path.join(cfg.path("data_dir"), "index.json"), {**index, "source": index_source(cfg)})
     Engine(cfg, FakeServer()).run("plan", catalog.load(cfg), 1)
     assert "using    1  | ?" in capsys.readouterr().out

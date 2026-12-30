@@ -46,14 +46,13 @@ def test_listings_are_paged_in_a_fixed_order(kind, waits):
 
 
 @pytest.mark.parametrize("kind", EMBY_LIKE)
-def test_fewer_titles_than_the_server_counted_is_reported(kind, waits, capsys):
+def test_fewer_titles_than_the_server_counted_is_not_the_whole_library(kind, waits):
     srv = counted(kind, hidden=2)
     fid = srv.add_library("Movies", [(f"m{n}", f"Film {n}", 2000, "Movie", {}) for n in range(5)])
-    srv.library_items(fid, "movie", "Movies")
-    assert "library 'Movies': the server counted 7 but sent 5" in capsys.readouterr().out
+    with pytest.raises(servers.IncompleteRead, match="library 'Movies': the server counted 7 but sent 5"):
+        srv.library_items(fid, "movie", "Movies")
     srv.hidden = 0
-    srv.library_items(fid, "movie", "Movies")
-    assert "counted" not in capsys.readouterr().out
+    assert len(srv.library_items(fid, "movie", "Movies")) == 5
 
 
 @pytest.mark.parametrize("kind", EMBY_LIKE)

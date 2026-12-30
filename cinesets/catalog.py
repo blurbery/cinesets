@@ -162,7 +162,7 @@ def _merge_custom(spec, custom, where):
         if not isinstance(raw, dict):
             raise SystemExit(f"{where}: every entry must be a collection, or a key with changes to one")
         key = raw.get("key")
-        if set(raw) > {"key"} and set(raw) <= {"key", "add_lists", *TEXT}:
+        if set(raw) > {"key"} and set(raw) <= {"key", "add_lists", "list_order", *TEXT}:
             if key not in at:
                 print(f"Note: {where}: {key!r} is not a collection any more, so the changes to it are skipped")
                 continue
@@ -173,6 +173,13 @@ def _merge_custom(spec, custom, where):
             elif raw.get("add_lists"):
                 added = [x for x in raw["add_lists"] if x not in (base.get("lists") or [])]
                 base["lists"], base["added_lists"] = list(base.get("lists") or []) + added, added
+            if "list_order" in raw and not base.get("titles"):
+                order = raw["list_order"]
+                if not isinstance(order, list) or not all(isinstance(x, str) for x in order):
+                    raise SystemExit(f"{where}: {key}: list_order must be a list of sources")
+                # A future catalogue can add or retire sources. A priority preference never adds one back.
+                available = base.get("lists") or []
+                base["lists"] = list(dict.fromkeys(s for s in order + available if s in available))
             base["built_in_text"] = {f: base.get(f) for f in TEXT}
             for field in TEXT:
                 if field in raw:

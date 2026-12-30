@@ -140,9 +140,12 @@ if ! grep -q '^Summary:' logs/first-plan.txt || grep -q '^Stopped early:' logs/f
   echo "The dry run failed. Fix the problem above (see logs/first-plan.txt), then run ./install.sh again."
   exit 1
 fi
-total=$(grep -c '^[a-z0-9][a-z0-9-]* *list ' logs/first-plan.txt || true)
-skipped=$(grep -cE ', so it is (not made|left as it is on the server)$' logs/first-plan.txt || true)
-echo "Collections that would be made: $((total - skipped)) ($skipped skipped because too few of their titles are in your library)"
+grep '^Summary:' logs/first-plan.txt
+grep 'apply would delete' logs/first-plan.txt || true
+if grep -q 'Could not verify existing collections' logs/first-plan.txt; then
+  echo "Could not verify existing collections. Check the server connection and run ./install.sh again."
+  exit 1
+fi
 grep -E '^!!' logs/first-plan.txt | head -n 20 || true
 echo "Full dry run: $(pwd)/logs/first-plan.txt"
 
@@ -203,5 +206,6 @@ case "$scheduled" in
        echo "                               Docker, which has its own schedule (docs/setup.md)."
      fi ;;
 esac
+echo "  Check the settings:          ./run.sh check"
 echo "  Change collections and posters in your browser:  ./run.sh web"
 echo "  Every command:               ./run.sh --help    Help: README.md and docs/dashboard.md"

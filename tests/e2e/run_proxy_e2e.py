@@ -210,7 +210,8 @@ def make_config(folder):
     with open(os.path.join(folder, "config.yml"), "w") as f:
         f.write('server: {type: emby, url: "http://127.0.0.1:9", api_key: "proxy-e2e"}\n'
                 "libraries: [{name: Movies, type: movie}]\n")
-    index = {"built": time.time(), "movie": {"imdb": {}, "tmdb": {}}, "show": {"tvdb": {}, "imdb": {}, "tmdb": {}},
+    source = {"server": {"type": "emby", "url": "http://127.0.0.1:9", "id": None}, "libraries": [["Movies", "movie", "1"]]}
+    index = {"built": time.time(), "source": source, "movie": {"imdb": {}, "tmdb": {}}, "show": {"tvdb": {}, "imdb": {}, "tmdb": {}},
              "items": {"m1": {"n": "Back to the Future", "y": 1985, "b": True, "k": "movie"}}}
     with open(os.path.join(folder, "data", "index.json"), "w") as f:
         json.dump(index, f)
