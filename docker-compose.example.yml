@@ -12,8 +12,8 @@
 #   docker compose run --rm -p 127.0.0.1:8095:8095 cinesets web --host 0.0.0.0   # the dashboard, while you need it
 #                                                    (or keep it running with the cinesets-web service below)
 #
-# Updating: docker compose pull && docker compose up -d. The image's :2 tag follows every 2.x release. Coming from :1?
-# Read "Moving from 1.x to 2" in docs/setup.md first, then change the tag on every service you use.
+# Updating: docker compose pull && docker compose up -d. The image's :3 tag follows every 3.x release. Coming from :1 or
+# :2? Read "Moving to 3" in docs/setup.md first, then change the tag on every service you use.
 #
 # The server address must be reachable from inside the container: use your server's LAN address (for
 # example http://192.0.2.10:8096, or http://192.0.2.10:8080 for Silo) or its container name on a shared
@@ -25,7 +25,7 @@
 # Compose names the project after the folder) and, for the dashboard, its own host port (see cinesets-web below).
 services:
   cinesets:
-    image: ghcr.io/blurbery/cinesets:2
+    image: ghcr.io/blurbery/cinesets:3
     # Or build the image from this folder (a git clone) instead: swap the image line above for these two, and
     # update with git pull && docker compose build --pull && docker compose up -d
     # build: .
@@ -49,7 +49,7 @@ services:
   # Give it the same image tag, TZ and env_file as cinesets above. To see whether they differ:
   #   docker compose exec cinesets-web /app/docker-entrypoint.sh check
   # cinesets-web:
-  #   image: ghcr.io/blurbery/cinesets:2    # or, if you build it: image: cinesets:local and pull_policy: never
+  #   image: ghcr.io/blurbery/cinesets:3    # or, if you build it: image: cinesets:local and pull_policy: never
   #   restart: unless-stopped
   #   command: ["web", "--host", "0.0.0.0"]
   #   ports:

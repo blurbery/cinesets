@@ -1,5 +1,46 @@
 # Changelog
 
+## [3.0.0](https://github.com/blurbery/cinesets/compare/v2.0.0...v3.0.0) (2026-12-30)
+
+
+### ⚠ BREAKING CHANGES
+
+* require one-time server confirmation for older collection records
+* review and restore collection changes on a verified server
+
+### Features
+
+* **cli:** check setup, inspect detailed plans and retry failed collections ([6e84bb3](https://github.com/blurbery/cinesets/commit/6e84bb3a5861481c24018e7c3a0f405c31a110fa))
+* **history:** preview and resume membership restores from recent runs ([6e84bb3](https://github.com/blurbery/cinesets/commit/6e84bb3a5861481c24018e7c3a0f405c31a110fa))
+* **matches:** explain title choices and support pins, exclusions and strict matching ([6e84bb3](https://github.com/blurbery/cinesets/commit/6e84bb3a5861481c24018e7c3a0f405c31a110fa))
+* review and restore collection changes on a verified server ([6e84bb3](https://github.com/blurbery/cinesets/commit/6e84bb3a5861481c24018e7c3a0f405c31a110fa))
+* **web:** compare live membership and apply selected changes ([6e84bb3](https://github.com/blurbery/cinesets/commit/6e84bb3a5861481c24018e7c3a0f405c31a110fa))
+* **web:** filter collections and opt in to future additions explicitly ([6e84bb3](https://github.com/blurbery/cinesets/commit/6e84bb3a5861481c24018e7c3a0f405c31a110fa))
+* **web:** reorder list sources and undo changes to their priority ([6e84bb3](https://github.com/blurbery/cinesets/commit/6e84bb3a5861481c24018e7c3a0f405c31a110fa))
+
+
+### Bug fixes
+
+* require one-time server confirmation for older collection records ([6e84bb3](https://github.com/blurbery/cinesets/commit/6e84bb3a5861481c24018e7c3a0f405c31a110fa))
+* **schedule:** reject empty scopes and retry temporary failures separately ([6e84bb3](https://github.com/blurbery/cinesets/commit/6e84bb3a5861481c24018e7c3a0f405c31a110fa))
+* **setup:** preserve library names, selections and unrelated settings when saving ([6e84bb3](https://github.com/blurbery/cinesets/commit/6e84bb3a5861481c24018e7c3a0f405c31a110fa))
+* **silo:** preserve library placement and the order of unmanaged collections ([6e84bb3](https://github.com/blurbery/cinesets/commit/6e84bb3a5861481c24018e7c3a0f405c31a110fa))
+* **sync:** keep existing titles when a source or library read is incomplete ([6e84bb3](https://github.com/blurbery/cinesets/commit/6e84bb3a5861481c24018e7c3a0f405c31a110fa))
+* **sync:** verify replacements and removals before reporting success ([6e84bb3](https://github.com/blurbery/cinesets/commit/6e84bb3a5861481c24018e7c3a0f405c31a110fa))
+* **web:** keep Lists accessible when the library cannot refresh ([6e84bb3](https://github.com/blurbery/cinesets/commit/6e84bb3a5861481c24018e7c3a0f405c31a110fa))
+* **web:** preserve edits during saves and ignore outdated list checks ([6e84bb3](https://github.com/blurbery/cinesets/commit/6e84bb3a5861481c24018e7c3a0f405c31a110fa))
+* **web:** stop cleanly while handing off dashboard requests ([6e84bb3](https://github.com/blurbery/cinesets/commit/6e84bb3a5861481c24018e7c3a0f405c31a110fa))
+
+
+### Performance
+
+* **restore:** batch large membership changes without blocking unrelated settings ([6e84bb3](https://github.com/blurbery/cinesets/commit/6e84bb3a5861481c24018e7c3a0f405c31a110fa))
+
+
+### Documentation
+
+* update the dashboard tour and installation examples for the current image ([6e84bb3](https://github.com/blurbery/cinesets/commit/6e84bb3a5861481c24018e7c3a0f405c31a110fa))
+
 ## [2.0.0](https://github.com/blurbery/cinesets/compare/v1.6.0...v2.0.0) (2026-12-19)
 
 CineSets now keeps existing collection members when too few replacements are available. Franchise collections can pick up newly released films automatically with an optional TMDB key.
