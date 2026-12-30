@@ -2,6 +2,21 @@
 
 ## [3.0.0](https://github.com/blurbery/cinesets/compare/v2.0.0...v3.0.0) (2026-12-30)
 
+### Before upgrading to 3.0
+
+> [!IMPORTANT]
+> **Already use CineSets? You need to do this once after updating to 3.0.**
+>
+> CineSets now checks that it's talking to the right server before it changes anything. Your scheduled updates will pause until you confirm yours. Your collections stay as they are in the meantime.
+>
+> 1. Back up `config.yml` and your `data` folder (on Docker, the whole `config` folder).
+> 2. Update CineSets. On Docker, change the image tag to `:3` first.
+> 3. Run `./run.sh plan`. On Docker: `docker compose run --rm cinesets plan`
+> 4. Check that the server and collection it shows are yours, then run the `adopt --only ...` command it gives you, starting it the same way as in step 3.
+> 5. Run `plan` again. If it looks right, you're done. On Docker, finish with `docker compose up -d`.
+>
+> New installs can skip this. Unraid steps and more help: [Moving to 3](https://github.com/blurbery/cinesets/blob/main/docs/setup.md#moving-to-3)
+
 
 ### ⚠ BREAKING CHANGES
 
