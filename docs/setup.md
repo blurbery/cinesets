@@ -38,9 +38,12 @@ folder, as in many LXC containers.
 The installer does the rest:
 
 1. It asks for your server's address and API key, and works out whether it's Emby, Jellyfin or Silo.
-2. It finds your movie and TV libraries, and asks whether you want every collection or just some.
-3. It downloads the streaming logos and does a dry run, which changes nothing.
-4. It offers to create the collections, and to keep them updated: trending every 6 hours, charts and seasonal
+2. It finds your movie and TV libraries, and asks which to use and in what order. When a title is in more than one,
+   the first library listed wins, so put your main ones first.
+3. It asks which collections to make: a small selection to start with, the sections and single collections you
+   choose, or every one. Then it can show you one of them, made of your own titles.
+4. It downloads the streaming logos and does a dry run, which changes nothing.
+5. It offers to create the collections, and to keep them updated: trending every 6 hours, charts and seasonal
    daily, and everything on Sundays.
 
 Posters with Japanese, Chinese or Korean text need one more download, the font that draws it (Noto Sans CJK, about
@@ -49,6 +52,16 @@ Posters with Japanese, Chinese or Korean text need one more download, the font t
 
 Then open the dashboard with `./run.sh web` to change collections and posters. Every setting is also explained
 in `config.example.yml`.
+
+## Checking the setup
+
+`./run.sh check` (on Docker, `docker compose run --rm cinesets check`) looks over an install and says which setting to
+fix. It covers the version, the server and its libraries, collections in `config.yml` that don't exist, the schedule
+and how its jobs last went, the time zone, and how old the library index and the lists are. It changes nothing, and
+exits with code 1 when something needs fixing.
+
+Its first line has your server's address. Leave that line, and any library names you'd rather keep private, out of a
+bug report. The rest never includes your API keys or the paths on your machine.
 
 ## Your server
 
@@ -89,7 +102,7 @@ It writes your answer into `config.yml`. Run without a terminal, setup stops and
 
 ## A TMDB key (optional)
 
-Setup asks for a TMDB API key last. With one, franchise collections pick up a new film once it's out, without
+Setup also asks for a TMDB API key. With one, franchise collections pick up a new film once it's out, without
 waiting for a CineSets update. Get it free at themoviedb.org: sign in, then Settings, API. Either the API key or the
 longer read access token works. Press Enter to skip it: the franchises then use the lists that come with CineSets,
 which are checked against TMDB every week. You can add or change the key later on the dashboard's Lists tab, in
@@ -98,8 +111,8 @@ API but is not endorsed or certified by TMDB.
 
 ## Docker
 
-Each release is published as `ghcr.io/blurbery/cinesets` for amd64 and arm64. The `1` tag follows every 1.x
-release, `latest` follows every release, and `1.5.0` (say) stays on that version.
+Each release is published as `ghcr.io/blurbery/cinesets` for amd64 and arm64. The `2` tag follows every 2.x
+release, `latest` follows every release, and `2.0.0` (say) stays on that version.
 
 ```bash
 mkdir cinesets && cd cinesets
@@ -108,16 +121,27 @@ curl -fsSLo docker-compose.yml https://raw.githubusercontent.com/blurbery/cinese
 docker compose pull
 docker compose run --rm cinesets setup     # your server's address and API key, and which collections
 docker compose run --rm cinesets logos
+docker compose run --rm cinesets check     # looks over the settings
+docker compose run --rm cinesets plan      # a dry run: shows what would be made and changes nothing
 docker compose up -d                       # creates the collections, then keeps them updated
 ```
 
 Inside the container `127.0.0.1` is the container itself, so give setup your server's LAN address (port 8080 for
 Silo). `up -d` runs the schedule from `config.yml`, the first time starting with everything straight away. When
-each job last ran is kept in `data/`, so a restart carries on where it left off, a job that didn't finish is tried
-again after about an hour. `docker compose stop` lets it finish the collection it's on first, and if Docker's grace
+each job last ran is kept in `data/`, so a restart carries on where it left off, and a job that didn't finish is tried
+again after about an hour. If it did finish but some collections failed for a reason that may pass (a list that
+didn't answer, say), only those are tried again, after an hour and then less and less often until the job's next turn.
+Something that won't pass by itself, like a collection of your own with the same name, isn't retried: the log and
+`check` list it as needing attention. `docker compose stop` lets it finish the collection it's on first, and if Docker's grace
 period runs out nothing is lost, as the record is saved after each collection. Changes to
 `config.yml`, from the dashboard or by hand, apply from the next job; restart the container only after changing
-the `schedule` itself. Any command in the README works as `docker compose run --rm cinesets <command>`.
+the `schedule` itself. Without a `schedule` in `config.yml` the default jobs run. One that is there but empty stops the
+scheduler with a message, so stop the container instead if you don't want scheduled runs. Any command in the README works as `docker compose run --rm cinesets <command>`.
+
+If you keep the dashboard running with the `cinesets-web` service, give it the same image tag, `TZ` and `env_file` as
+`cinesets`. Otherwise seasonal collections can start and end on different days in each, or the dashboard can be
+without a key that only the scheduler has. `check` compares the service it runs in with the scheduler:
+`docker compose exec cinesets-web /app/docker-entrypoint.sh check`.
 
 To build the image yourself instead, clone the repository, copy `docker-compose.example.yml` to
 `docker-compose.yml`, swap its `image` line for the two `build` lines under it, and run
@@ -140,15 +164,16 @@ Use the Docker image on these, with CineSets' folder somewhere that survives a r
   ```bash
   wget -O /boot/config/plugins/dockerMan/templates-user/my-CineSets.xml \
     https://raw.githubusercontent.com/blurbery/cinesets/main/deploy/unraid/cinesets.xml
-  docker run --rm -it -e PUID=99 -e PGID=100 -v /mnt/user/appdata/cinesets:/config ghcr.io/blurbery/cinesets:1 setup
-  docker run --rm -it -e PUID=99 -e PGID=100 -v /mnt/user/appdata/cinesets:/config ghcr.io/blurbery/cinesets:1 logos
+  docker run --rm -it -e PUID=99 -e PGID=100 -v /mnt/user/appdata/cinesets:/config ghcr.io/blurbery/cinesets:2 setup
+  docker run --rm -it -e PUID=99 -e PGID=100 -v /mnt/user/appdata/cinesets:/config ghcr.io/blurbery/cinesets:2 logos
+  docker run --rm -it -e PUID=99 -e PGID=100 -v /mnt/user/appdata/cinesets:/config ghcr.io/blurbery/cinesets:2 plan
   ```
 
-  Then add the container from the CineSets template (Docker, Add Container) and turn on its autostart. Use
+  The last one is a dry run, which changes nothing. Then add the container from the CineSets template (Docker, Add Container) and turn on its autostart. Use
   `docker run` as above for other commands too, rather than the container's console, which runs as root.
 - **TrueNAS SCALE** can't install `python3-venv`, so the installer can't make its Python environment. Run the same
   `setup` and `logos` commands in its shell, with a dataset of your own in place of `/mnt/user/appdata/cinesets` and
-  the apps user (`PUID=568`, `PGID=568`). Then add a Custom App with the image `ghcr.io/blurbery/cinesets:1`, that
+  the apps user (`PUID=568`, `PGID=568`). Then add a Custom App with the image `ghcr.io/blurbery/cinesets:2`, that
   dataset mounted at `/config` and the same `PUID` and `PGID`.
 - **Synology** has no git or sudo by default. Make a Container Manager project from `docker-compose.example.yml` in
   a shared folder such as `/volume1/docker/cinesets`, with `PUID` and `PGID` set to your DSM user. Setup needs a
@@ -169,7 +194,35 @@ minimum), 1 failed`, and `Stopped early: ...` above it when it stopped to spare 
 when something failed or it stopped early, so cron mail, systemd and the dashboard show the problem. Collections
 left as they are because too few of their titles are in your library don't count as failures.
 
+In your own scripts, an empty `--only ""` or `--group ""` (an unset variable, say) is refused, never read as every
+collection. `remove` takes one of `--only`, `--group`, `--unpicked` and `--all` at a time.
+
+## Confirming an existing server
+
+Keep `data/` with its server. New installations remember the server in `data/server.json`. A server that
+provides a stable ID can change address and keep its collections. Otherwise CineSets checks its type and address.
+
+Older installations may already have collections recorded in `data/state.json` without a server record. In
+that case Apply and scheduled writes pause. Run `./run.sh plan` and check the server address, name and ID against your
+record. If this is the same installation, use the single key printed in the message, for example
+`./run.sh adopt --only m-rocky`, then run `./run.sh plan --details --only m-rocky`. The confirmation binds the
+whole existing record to this server. Only confirm when the whole record belongs here. For another server,
+choose a separate `data_dir`. Confirmation never adopts a new collection by name.
+
+If no ID and name match, keep scheduled writes paused. Check the server, catalogue and backup first.
+If the record is wrong, restore the correct backup. If you verified that every recorded collection was
+deleted on this server, back up the whole data folder, then run `./run.sh forget KEY` for each obsolete
+key in `data/state.json`. Forget removes the local record and leaves the server alone. Unpick any collection
+you want to stay deleted, since Apply can recreate picked collections. Check `./run.sh plan` before
+resuming the schedule.
+
+CineSets uses a unique temporary name while creating a collection. If a request times out, a later run
+can recognize that name and finish the work. If a delayed copy arrives after a replacement succeeded,
+the extra copy can remain under its temporary name. Verify which ID is managed before removing any copy.
+
 ## Updating CineSets
+
+Coming from 1.x? Read [Moving from 1.x to 2](#moving-from-1x-to-2) first.
 
 ```bash
 git pull && ./install.sh
@@ -184,23 +237,48 @@ On Docker:
 - with the published image: `docker compose pull && docker compose up -d`;
 - with an image you build: `git pull && docker compose build --pull && docker compose up -d`.
 
+After updating, run `check`, then `plan`. If the ownership check fails,
+[confirm the existing server](#confirming-an-existing-server) before applying or resuming the schedule.
+
 What changed is on the [Releases](https://github.com/blurbery/cinesets/releases) page.
+
+### Moving from 1.x to 2
+
+Your settings, posters and record of collections carry over. Docker installs on the `:1` tag stay on 1.x until you
+change it.
+
+1. Keep a copy of `config.yml`, `custom-collections.yml` (if you have one) and the `data/` folder. On Docker they're all
+   in `./config`.
+2. If `config.yml` has a `schedule`, check that each job has `only`, `group` or both, or `all: true` for every picked
+   collection, like `{every_hours: 168, all: true}`. A job with only `every_hours` stops the 2.x scheduler. The default
+   schedule needs no change.
+3. Update. With git, `git pull && ./install.sh`. On Docker, change `ghcr.io/blurbery/cinesets:1` to
+   `ghcr.io/blurbery/cinesets:2` on every service in `docker-compose.yml`, `cinesets-web` included, then
+   `docker compose pull`. On Unraid, edit the container and change the tag in Repository.
+4. Run `check`, then `plan`. [Confirm the existing server](#confirming-an-existing-server) if prompted,
+   then repeat both checks and read what would change.
+5. On Docker, start it again with `docker compose up -d`.
 
 > [!IMPORTANT]
 > Keep the `data/` folder (Docker: `./config/data`). It's how CineSets knows which collections are its own. If
-> you lose it, run `./run.sh adopt --all` so it takes them back instead of making new ones.
+> you lose it, restore a backup first. Without a backup, check each collection on the server before using
+> `./run.sh adopt --only KEY`. Adoption by name gives CineSets permission to edit or delete that collection.
+> A personal collection can have the same name.
 
 <details>
 <summary><b>Updating an older install</b></summary>
 
 - **A `docker-compose.yml` you copied before the published image** still builds from the folder, and `git pull`
   doesn't change it. To use the published image, replace its `build: .` and `image: cinesets:local` lines with
-  `image: ghcr.io/blurbery/cinesets:1` (and drop `pull_policy: never` from `cinesets-web`), then
+  `image: ghcr.io/blurbery/cinesets:2` (and drop `pull_policy: never` from `cinesets-web`), then
   `docker compose pull && docker compose up -d`. You can also drop `container_name`.
 - **Jobs with only `every_hours`** now need an explicit scope in `config.yml`. To update every picked collection,
   use `{every_hours: 168, all: true}` with your preferred interval. To limit a job, use `group`, `only` or both
   with comma-separated names. The scheduler checks every job before starting. If a setting is misspelled or a
-  filter is empty, correct the job and restart the scheduler.
+  filter is empty, correct the job and restart the scheduler. An empty `schedule:` stops it too, where it used to run
+  the default jobs: take the line out to use those.
+- **Scripts that combine `remove` filters**, like `remove --unpicked --group kids`, now stop with a message. They used to
+  delete everything that matched either one. Run one `remove` for each, and check the list it shows before you confirm.
 - **A schedule in `/etc/cron.d` that runs as root**, from an older `deploy/cron.example`, now stops with a note in
   `logs/` when the folder belongs to another user. Put that user in place of `root` in the file, and give them back
   anything root made there: `sudo chown -R <user> /opt/cinesets`. The installer warns about both.
@@ -224,7 +302,7 @@ On Docker, in the folder with `docker-compose.yml`:
 
 1. `docker compose down` stops the schedule (and the dashboard, if you run it).
 2. `docker compose run --rm cinesets remove --all` deletes the collections CineSets made.
-3. `docker image rm ghcr.io/blurbery/cinesets:1` removes the image (`cinesets:local` if you built it).
+3. `docker image rm ghcr.io/blurbery/cinesets:2` removes the image (`cinesets:local` if you built it).
 4. Delete the folder, `config/` included.
 
 You can also delete the API key you made for CineSets on your server (Emby and Jellyfin: Dashboard > API Keys;

@@ -51,7 +51,7 @@ def test_setup_can_use_the_ca_file_that_signed_the_certificate(tmp_path, monkeyp
     ca = tmp_path / "my-ca.pem"
     ca.write_text("-----BEGIN CERTIFICATE-----\n")
     monkeypatch.setattr(cli.sys, "stdin", Terminal())
-    answer(monkeypatch, URL, "1", str(ca), "")
+    answer(monkeypatch, URL, "1", str(ca), "", "n")
     cli.setup(str(tmp_path / "config.yml"))
     cfg = config.load(str(tmp_path / "config.yml"))
     assert cfg["server"]["type"] == "jellyfin" and cfg["server"]["verify"] == str(ca)
@@ -60,7 +60,7 @@ def test_setup_can_use_the_ca_file_that_signed_the_certificate(tmp_path, monkeyp
 
 def test_setup_can_skip_the_certificate_check(tmp_path, monkeypatch, self_signed, capsys):
     monkeypatch.setattr(cli.sys, "stdin", Terminal())
-    answer(monkeypatch, URL, "2", "")
+    answer(monkeypatch, URL, "2", "", "n")
     cli.setup(str(tmp_path / "config.yml"))
     assert config.load(str(tmp_path / "config.yml"))["server"]["verify"] is False
     assert "can't tell your server from something pretending to be it" in capsys.readouterr().out
@@ -98,6 +98,6 @@ def test_a_trusted_server_is_never_asked_about(tmp_path, monkeypatch):
     monkeypatch.setattr(getpass, "getpass", lambda prompt="": "key")
     serve_libraries(monkeypatch, lambda self, path: [{"Name": "Movies", "CollectionType": "movies"}])
     monkeypatch.setattr(cli.sys, "stdin", Terminal())
-    answer(monkeypatch, URL, "")
+    answer(monkeypatch, URL, "", "n")
     cli.setup(str(tmp_path / "config.yml"))
     assert config.load(str(tmp_path / "config.yml"))["server"]["verify"] is True

@@ -6,11 +6,14 @@
 #   docker compose pull
 #   docker compose run --rm cinesets setup    # your server's address and API key, and which collections
 #   docker compose run --rm cinesets logos
+#   docker compose run --rm cinesets check     # looks over the settings
+#   docker compose run --rm cinesets plan      # a dry run: shows what would be made and changes nothing
 #   docker compose up -d                       # creates the collections, then keeps them updated
 #   docker compose run --rm -p 127.0.0.1:8095:8095 cinesets web --host 0.0.0.0   # the dashboard, while you need it
 #                                                    (or keep it running with the cinesets-web service below)
 #
-# Updating: docker compose pull && docker compose up -d. The image's :1 tag follows every 1.x release.
+# Updating: docker compose pull && docker compose up -d. The image's :2 tag follows every 2.x release. Coming from :1?
+# Read "Moving from 1.x to 2" in docs/setup.md first, then change the tag on every service you use.
 #
 # The server address must be reachable from inside the container: use your server's LAN address (for
 # example http://192.0.2.10:8096, or http://192.0.2.10:8080 for Silo) or its container name on a shared
@@ -22,7 +25,7 @@
 # Compose names the project after the folder) and, for the dashboard, its own host port (see cinesets-web below).
 services:
   cinesets:
-    image: ghcr.io/blurbery/cinesets:1
+    image: ghcr.io/blurbery/cinesets:2
     # Or build the image from this folder (a git clone) instead: swap the image line above for these two, and
     # update with git pull && docker compose build --pull && docker compose up -d
     # build: .
@@ -34,16 +37,19 @@ services:
       PUID: 1000    # CineSets runs as this user and group, not root; ./config is handed to them
       PGID: 1000
       # TZ: Europe/London   # your time zone: seasonal collections (Halloween, Christmas) start and end by its date,
-      #                     # and without it the container goes by UTC
+      #                     # and without it the container goes by UTC. Set it on cinesets-web too
     # Optional: keep the API key out of config.yml by putting CINESETS_API_KEY=... in ./config/cinesets.env, and a
-    # TMDB key (franchises pick up new films by themselves) as CINESETS_TMDB_API_KEY=... in the same file
+    # TMDB key (franchises pick up new films by themselves) as CINESETS_TMDB_API_KEY=... in the same file. Turn it on
+    # for cinesets-web too, or the dashboard doesn't have the keys
     # env_file: ./config/cinesets.env
 
   # The dashboard, always running (optional; see docs/dashboard.md). It is published on this host's 127.0.0.1 only:
   # use Tailscale (tailscale serve --bg 8095) or a reverse proxy with HTTPS on the host to reach it from elsewhere.
   # Get the sign-in link with: docker compose run --rm cinesets web --link
+  # Give it the same image tag, TZ and env_file as cinesets above. To see whether they differ:
+  #   docker compose exec cinesets-web /app/docker-entrypoint.sh check
   # cinesets-web:
-  #   image: ghcr.io/blurbery/cinesets:1    # or, if you build it: image: cinesets:local and pull_policy: never
+  #   image: ghcr.io/blurbery/cinesets:2    # or, if you build it: image: cinesets:local and pull_policy: never
   #   restart: unless-stopped
   #   command: ["web", "--host", "0.0.0.0"]
   #   ports:
@@ -53,6 +59,8 @@ services:
   #   environment:
   #     PUID: 1000
   #     PGID: 1000
+  #     # TZ: Europe/London    # the same as cinesets above
+  #   # env_file: ./config/cinesets.env    # the same as cinesets above
   #   healthcheck:    # the sign-in page answers without signing in
   #     test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8095/', timeout=5)"]
   #     interval: 1m

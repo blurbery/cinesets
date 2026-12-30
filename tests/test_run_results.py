@@ -79,7 +79,7 @@ def test_apply_ends_with_a_summary_line(make_cfg, capsys):
     assert last_lines(out) == ["Summary: 2 created, 1 left as they are (below the minimum)"] and result.ok
     assert "m-big: below its minimum (3 of 9 matches), so it is not made" in out
     result = eng.run("apply", catalog.load(cfg), 8)
-    assert last_lines(capsys.readouterr().out) == ["Summary: 2 updated, 1 left as they are (below the minimum)"]
+    assert last_lines(capsys.readouterr().out) == ["Summary: 2 unchanged, 1 left as they are (below the minimum)"]
 
 
 def test_below_the_minimum_says_it_is_left_as_it_is(make_cfg, capsys):
@@ -100,14 +100,14 @@ def test_plan_says_what_apply_would_do(make_cfg, capsys):
     capsys.readouterr()
     srv.calls.clear()
     eng.run("plan", catalog.load(cfg), 8)
-    assert last_lines(capsys.readouterr().out) == ["Summary: 1 would create, 1 would update"] and srv.writes() == []
+    assert last_lines(capsys.readouterr().out) == ["Summary: 1 would create, 1 unverified"] and srv.writes() == []
 
 
 def test_plan_shows_matches_when_it_cannot_list_the_collections(make_cfg, capsys):
     cfg, srv, eng = setup_run(make_cfg)
     failing(srv, lambda m, p: "BoxSet" in p, ServerError("GET /Items -> 403 forbidden", 403))
     assert eng.run("plan", catalog.load(cfg), 8).ok
-    assert last_lines(capsys.readouterr().out) == ["Summary: 2 matched"]
+    assert last_lines(capsys.readouterr().out) == ["Summary: 2 matched, 2 unverified, Could not verify existing collections"]
 
 
 def test_a_failed_list_fails_the_run_but_below_minimum_does_not(make_cfg, monkeypatch, capsys):
@@ -276,6 +276,90 @@ def test_a_broken_saved_backdrop_is_deleted_and_the_poster_still_made(make_cfg, 
     assert "downloaded again next run" in capsys.readouterr().out
     eng.run("apply", catalog.load(cfg), 8)               # the next run downloads it again and finishes the poster
     assert os.path.exists(saved) and state(cfg)["m-one"]["design"]
+
+
+STRUGGLING = [ServerError("GET -> 429 slow down", 429), ServerError("GET -> 503 unavailable", 503),
+              requests.ConnectionError("simulated"), requests.ReadTimeout("simulated")]
+
+
+@pytest.mark.parametrize("cmd", ["apply", "posters"])
+@pytest.mark.parametrize("error", STRUGGLING, ids=["429", "503", "dropped", "timeout"])
+def test_a_struggling_server_while_artwork_is_read_stops_the_run_before_any_write(make_cfg, capsys, cmd, error):
+    cfg, srv, eng = setup_run(make_cfg)
+    asked = []
+    failing(srv, lambda m, p: "/Images/Backdrop" in p and not asked.append(p), error)
+    result = eng.run(cmd, catalog.load(cfg), 2)
+    assert result.stopped and not result.ok and len(asked) == 1 and srv.writes() == []
+    assert "Stopped early: " in capsys.readouterr().out and not os.listdir(eng.backdrops)
+
+
+@pytest.mark.parametrize("error", [ServerError("GET -> 404 no image", 404), ServerError("GET -> 500 bad image", 500),
+                                   ServerError("no backdrop"), OSError("simulated"), ValueError("simulated")])
+def test_a_picture_that_is_missing_or_unreadable_gives_a_plain_background(make_cfg, capsys, error):
+    cfg, srv, eng = setup_run(make_cfg)
+    failing(srv, lambda m, p: "/Images/Backdrop" in p, error)
+    assert eng.run("apply", catalog.load(cfg), 2).created == 2
+    assert "using a plain background" in capsys.readouterr().out
+
+
+def test_a_list_that_cannot_be_fetched_is_not_the_servers_trouble(make_cfg, monkeypatch):
+    yml = "collections:\n  - {key: m-list, group: genres, type: movie, title: Listed, lists: [someone/gone]}\n"
+    cfg, srv, eng = setup_run(make_cfg, yml + TWO.replace("collections:\n", ""))
+
+    def down(*a, **kw):
+        raise requests.ConnectionError("simulated")
+    monkeypatch.setattr("cinesets.lists.requests.get", down)
+    result = eng.run("apply", catalog.load(cfg), 2)
+    assert result.failed == 1 and not result.stopped and result.created == 2
+
+
+@pytest.mark.parametrize("kind", ["emby", "jellyfin"])
+@pytest.mark.parametrize("where", ["upload", "before", "after"])
+def test_a_struggling_server_during_a_poster_upload_gets_no_more_writes(make_cfg, monkeypatch, kind, where):
+    monkeypatch.setattr("cinesets.engine.time.sleep", lambda s: None)
+    cfg, srv, eng = setup_run(make_cfg, kind=kind)
+    colls = catalog.load(cfg)[:1]
+    assert eng.run("apply", colls, 2).ok
+    colls[0]["accent"], colls[0]["overview"] = "gold", "New words"     # a new poster and new details
+    real, uploads, writes = srv.call, [], []
+    item = srv.item
+
+    def call(method, path, **kw):
+        if method == "POST" and "/Images/" in path:
+            uploads.append(path)
+            if where == "upload":
+                raise ServerError("POST -> 429 slow down", 429)
+        if method in ("POST", "DELETE"):
+            writes.append(path)
+        return real(method, path, **kw)
+
+    def read(user_id, cid):
+        if where == "before" and not uploads or where == "after" and uploads:
+            raise ServerError("GET -> 429 slow down", 429)
+        return item(user_id, cid)
+    srv.call, srv.item = call, read
+    result = eng.run("apply", colls, 2)
+    assert "slow down" in result.stopped and len(writes) == (1 if where == "after" else 0)
+    srv.call, srv.item = real, item
+    assert eng.run("apply", colls, 2).ok                                # and the next run finishes both
+    (coll,) = srv.collections.values()
+    assert coll["meta"]["Overview"] == "New words"
+    if where != "after":                                                # there the poster was already on the server
+        assert state(cfg)["m-one"]["poster"]
+
+
+@pytest.mark.parametrize("kind", ["emby", "jellyfin"])
+def test_a_server_that_struggles_right_after_a_create_gets_no_more_writes(make_cfg, kind):
+    cfg, srv, eng = setup_run(make_cfg, kind=kind)
+    item, reads = srv.item, []
+
+    def busy(user_id, cid):
+        reads.append(cid)
+        raise ServerError("GET -> 429 slow down", 429)
+    srv.item = busy
+    assert eng.run("apply", catalog.load(cfg), 2).stopped and len(srv.writes()) == len(reads) == 1
+    srv.item = item
+    assert eng.run("apply", catalog.load(cfg), 2).ok and len(srv.collections) == 2
 
 
 # ---------------------------------------------------------------- seasonal windows

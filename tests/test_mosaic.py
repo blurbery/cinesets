@@ -12,13 +12,14 @@ import random
 import time
 
 import pytest
+import requests
 from PIL import Image
 
 from cinesets import catalog, cli, config, mosaic, posters, scenes, web
 from cinesets.engine import Engine
 from cinesets.servers import ServerError
 from cinesets.store import load_json, save_json
-from conftest import FakeServer
+from conftest import FakeServer, index_source
 from test_server_retries import Answer, client, waits  # noqa: F401 (waits is a fixture)
 from test_silo import silo_run  # noqa: F401 (a fixture)
 from test_web import decode, key_of, start
@@ -41,7 +42,7 @@ def seed(cfg, films=FILMS, no_poster=(), old=False):
     items = {i: {"n": n, "y": y, "b": True, "k": "movie", **({} if old else {"p": i not in no_poster})}
              for i, n, y in films}
     save_json(os.path.join(cfg.path("data_dir"), "index.json"),
-              {"built": time.time(), "movie": {"imdb": {}, "tmdb": {}}, "show": {"tvdb": {}, "imdb": {}, "tmdb": {}},
+              {"built": time.time(), "source": index_source(cfg), "movie": {"imdb": {}, "tmdb": {}}, "show": {"tvdb": {}, "imdb": {}, "tmdb": {}},
                "items": items})
 
 
@@ -281,6 +282,22 @@ def test_when_the_posters_cannot_be_fetched_the_mosaic_is_tried_again_next_run(m
     srv.calls.clear()
     run(eng, cfg)
     assert len(state(cfg)["tiles"]) == 9 and len(uploads(srv)) == 1              # the mosaic, this time
+
+
+@pytest.mark.parametrize("error, stops", [(ServerError("GET -> 429 slow down", 429), True),
+                                          (requests.ConnectionError("simulated"), True),
+                                          (ServerError("GET -> 500 bad image", 500), False)])
+def test_a_struggling_server_while_tiles_are_fetched_stops_the_run(make_cfg, error, stops):
+    cfg, srv, eng = setup(make_cfg)
+    asked = []
+
+    def poster(item, width=400, quality=90):
+        asked.append(item)
+        raise error
+    srv.poster_image = poster
+    result = run(eng, cfg)
+    assert bool(result.stopped) is stops and len(asked) == (1 if stops else mosaic.TRIES)
+    assert (srv.writes() == []) is stops
 
 
 def test_the_grid_size_alone_changes_no_other_poster(make_cfg):

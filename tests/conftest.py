@@ -54,6 +54,8 @@ class FakeBase:
         self.libraries = {}            # name -> folder id
         self.page_cap = None           # send at most this many items per page, whatever Limit asks for
         self.ignore_start = False      # always send the first page, as a server without paging would
+        self.server_id = None          # its own id. Without one, CineSets tells servers apart by their address
+        self.count = None              # the TotalRecordCount a listing gives, when it gives one
 
     # --- helpers for tests
     def add_item(self, iid, name, kind="Movie"):
@@ -71,7 +73,7 @@ class FakeBase:
     def page(self, items, q):
         start = 0 if self.ignore_start else int(q.get("StartIndex", 0))
         n = min(int(q.get("Limit", len(items))), self.page_cap or len(items))
-        return Resp(data={"Items": items[start:start + n]})
+        return Resp(data={"Items": items[start:start + n], **({} if self.count is None else {"TotalRecordCount": self.count})})
 
     def add_collection(self, name, members=()):
         cid = str(self.next_id)
@@ -88,6 +90,8 @@ class FakeBase:
         u = urlparse(path)
         q = {k: v[0] for k, v in parse_qs(u.query).items()}
         parts = u.path.strip("/").split("/")
+        if method == "GET" and u.path == "/System/Info/Public":
+            return Resp(data={"Id": self.server_id} if self.server_id else {})
         if method == "GET" and u.path == "/Library/VirtualFolders":
             return Resp(data=[{"Name": n, "ItemId": fid} for n, fid in self.libraries.items()])
         if method == "GET" and u.path == "/Items":
@@ -192,8 +196,22 @@ def make_cfg(tmp_path):
     return _make
 
 
+def index_source(cfg, folders=None):
+    """What an index notes about the server and the libraries it was made from."""
+    return {"server": {**{k: cfg["server"][k] for k in ("type", "url")}, "id": None},
+            "libraries": [[lib["name"], lib["type"], (folders or {}).get(lib["name"])] for lib in cfg["libraries"]]}
+
+
+def bind_server(cfg):
+    """Note the server the data folder belongs to, as the run that made its collections does."""
+    save_json(os.path.join(cfg.path("data_dir"), "server.json"), index_source(cfg)["server"])
+
+
 def seed_index(cfg, items):
-    """Write a fresh library index so no server read is needed. items: {id: (name, year, kind)}."""
-    index = {"built": time.time(), "movie": {"imdb": {}, "tmdb": {}}, "show": {"tvdb": {}, "imdb": {}, "tmdb": {}},
+    """What an earlier run leaves behind: the server the data folder belongs to, and a fresh library index, so no
+    library needs reading. items: {id: (name, year, kind)}."""
+    index = {"built": time.time(), "source": index_source(cfg),
+             "movie": {"imdb": {}, "tmdb": {}}, "show": {"tvdb": {}, "imdb": {}, "tmdb": {}},
              "items": {i: {"n": n, "y": y, "b": True, "k": k} for i, (n, y, k) in items.items()}}
     save_json(os.path.join(cfg.path("data_dir"), "index.json"), index)
+    bind_server(cfg)

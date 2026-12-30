@@ -123,6 +123,95 @@ The Lists tab shows the MDBList lists behind every collection, each linking to i
   with CineSets. A key set in `CINESETS_TMDB_API_KEY` is changed there instead. This product uses the TMDB API but is
   not endorsed or certified by TMDB.
 
+## Review changes
+
+Save your picks, then choose **Review changes**. If you have a draft, the dashboard lets you save first
+or compare the last saved version. Check the server, libraries, settings revision and index age at the top.
+**Dry run** is the faster text report. It lists existing collections without reading each one's titles.
+
+The detailed review reads up to 12 collections at a time. Open a row to see the titles to add or remove,
+the poster status and any change of library. Seasonal deletions appear first and need confirmation.
+A failed source or uncertain ownership can leave a row unavailable. If the dashboard cannot verify the
+server listing, it disables Apply for the review.
+
+Use **Select only this**, choose a section at the bottom or tick the changes you want. Apply checks
+the saved selection against the server again before it writes. If the target, settings, index or live
+membership changed, run the review again. A scheduled run remains independent of this selection.
+
+Every Apply checks that the server kept all replacements before removing old titles or detaching a
+library. It checks the result again after removals. If a write cannot be confirmed, check **Last run**
+and refresh the library before retrying. Some additions may already be visible.
+
+**Collections** can filter by server record, minimum, problems, season or custom entries. The server
+and outcome filters reflect the last run. Use Review changes for a fresh comparison. A section
+checkbox changes the entire section, including hidden rows. The toolbar acts on visible matches.
+Select the separate box for future additions if you want a section to grow with catalogue updates.
+
+## Matches and priority
+
+**Matches** in Collections or Lists shows the source counts, duplicates, library matches, exclusions,
+cap and minimum. Open **Resulting membership** for the final titles. On Silo, titles outside the
+selected library drop out before the size limit. Use **Refresh library** in Lists to update the index.
+
+If CineSets cannot read the configured libraries, you can still open Lists, edit settings and run
+**Check setup**. Wait for any running job to finish, check the names in `config.yml` and verify the
+connection. Choose **Refresh library** to resume previews, matching and runs. Restart the dashboard
+if you changed the server connection or data folder.
+
+Franchises try provider IDs before title and year, then an approximate name with a year within one year
+of the requested date. **Strict matching** skips a name match with a conflicting known ID. Search the
+library to pin the right title, or exclude a title. Pins get priority and still have to fit the selected
+library, genre rules and limit. **Reset** removes a title choice. Choices save immediately to
+`data/matches.json`. A server with a stable ID keeps its choices when its address changes.
+Otherwise they follow the server type and address. When the same server first supplies an ID, CineSets
+checks the library folders and chosen titles before moving those preferences to the new ID. If the
+server record conflicts, or a choice has no server information, set the choices again and review
+the resulting additions and removals before applying.
+
+The arrows in Lists reorder sources, including built-in ones. Earlier lists fill a capped collection first.
+The result appears below the row. **Undo** restores the previous order if nobody changed it since.
+The dashboard stores priority in `custom-collections.yml`, so updating the catalogue can still add or retire
+sources. A built-in list can move but cannot be removed here.
+
+If one list goes stale, scheduled and command-line runs can still add titles from healthy lists to
+spare slots in the same library. CineSets keeps existing members and defers removals and moves.
+**Last run** identifies the affected source. Fix its access or update the lists, then review again.
+A reviewed Apply never substitutes a smaller change for the one you selected.
+
+## Last run and recovery
+
+Open the log, then **Last run** for the latest successful Apply, failures and source freshness.
+CineSets keeps 30 local Apply and restore summaries, including scheduled runs. It shows the next
+expected run when its own scheduler has recorded a job. External cron times are unknown.
+**Retry failed collections** reviews only the failed keys that are still picked. The scheduler retries
+temporary failures after an hour, then doubles the wait up to the next regular run. Resolve ownership
+conflicts before retrying.
+
+**Preview restore** compares the current membership with a saved snapshot. CineSets keeps the latest
+60 snapshots of nonempty collections and the rest of the run containing the 60th snapshot. A single
+100-collection change keeps all 100 recovery points. Large runs can use more disk space.
+Recovery points follow a server to a new address when CineSets can verify its type and stable ID.
+Keep the same address when the server has no stable ID. Restore checks ownership, title availability, membership
+and library placement before writing.
+The definition must still exist, so put back a removed custom definition before trying to restore it.
+A seasonal deletion can be recreated under a new ID. Previous links, artwork, ordering and other
+server associations may be lost. Restore does not change the rules for the next Apply.
+
+If a run stops, check **Last run** and the server before retrying. The dashboard waits up to eight seconds
+for an active Restore when stopping. If Restore was interrupted, open **Preview restore** on the same
+snapshot and confirm the remaining changes. Restore can resume from either side of its last request
+or from the exact state left by the original Apply. That includes a scheduled run returning the collection
+to that state. Large restores use batches of up to 40 titles on Emby and Jellyfin. Silo writes one title
+at a time. You can save unrelated settings while Restore runs.
+
+If the server kept only part of a batch, Restore stops to protect later edits. If Apply itself was
+interrupted, a preview can show the differences without offering a Restore button. Check the live
+collection before finishing Apply or reconciling the titles by hand.
+
+Use **Check setup** in the log for connection, library, version and schedule checks. **Export check results**
+downloads only the version, server type and status of each check. Library names, addresses, paths,
+credentials and raw log lines stay out of the export.
+
 ## How many titles
 
 "Most titles per collection" caps every collection, so with 25 none holds more than 25. It never makes one bigger:
@@ -142,10 +231,9 @@ usual. Franchises always keep every film in their list. These are saved under `l
   hand edit), saving says so instead of overwriting the changes. Reload, then save again.
 - **Artwork:** choices are saved as soon as you make them, in `data/state.json` with the rest of CineSets' record,
   and `--reshuffle` leaves them alone. Keep the `data/` folder, as the README says.
-- **When posters change:** on the next apply, whether that's the Apply button, `./run.sh apply` or the schedule. On
-  Docker the schedule reads `config.yml` again before every job, so there's nothing to restart. With unsaved
-  changes, Apply offers to save them first. When a run ends, the run log says how it went: what was created and
-  updated, any problems (the lines starting with `!!`) and whether it stopped early.
+- **When posters change** depends on the next Apply or scheduled run. Saving a design changes the
+  local preview. Review changes tells you whether the server still needs a poster upload. Docker reads
+  your configuration again before every job.
 
 ## Reaching it from another computer
 

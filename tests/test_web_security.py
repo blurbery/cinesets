@@ -468,8 +468,8 @@ def test_any_name_is_answered_without_web_hosts(make_cfg):
 
 # ---------------------------------------------------------------- starting up
 class StubServer:
-    def serve_forever(self):
-        raise KeyboardInterrupt
+    def handle_request(self):
+        self.stop(web.signal.SIGTERM, None)
 
     def server_close(self):
         pass
@@ -479,13 +479,13 @@ class StubServer:
 def start_up(monkeypatch):
     """serve() as far as its start-up messages, with the demo's dashboard and without listening anywhere. Gives what
     make_server was asked for."""
-    got, dashboard = {}, web.Dashboard
+    got, dashboard, stub = {}, web.Dashboard, StubServer()
 
     def make(app, host, port, sign_in, public, hosts=None):
         got.update(host=host, public=public, hosts=hosts)
-        return StubServer()
+        return stub
     monkeypatch.setattr(web, "make_server", make)
-    monkeypatch.setattr(web.signal, "signal", lambda *a: None)
+    monkeypatch.setattr(web.signal, "signal", lambda sig, handler: setattr(stub, "stop", handler))
     monkeypatch.setattr(web, "Dashboard", lambda cfg_path=None, demo=False: dashboard(demo=True))
     return got
 

@@ -20,11 +20,11 @@ from cinesets.servers.base import Server
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CENTRE = sorted(glob.glob(os.path.join(ROOT, "cinesets", "*.py")))
 SHELL = sorted(name for name, _ in inspect.getmembers(Server, inspect.isfunction) if not name.startswith("_"))
-SHELL_DATA = ("TYPE", "KEY_PAGE", "SETUP_NOTE")
+SHELL_DATA = ("TYPE", "KEY_PAGE", "SETUP_NOTE", "ORDER_COLLECTIONS", "MEMBERSHIP_BATCH")
 # what only a server module should say: servers' names, and their API paths and headers
 SERVER_WORDS = ("emby", "jellyfin", "silo", "plex", "mediabrowser", "/api/v2", "/items/", "/items?", "/collections/",
                 "/collections?", "/library/virtualfolders", "/system/info", "/users/", "boxset")
-FROM_SERVERS = {"SERVERS", "ServerError", "chunks", "connect", "detect", "load", "names", "server_class", "trim"}
+FROM_SERVERS = {"BUSY", "IncompleteRead", "SERVERS", "ServerError", "chunks", "connect", "detect", "load", "names", "server_class", "trim"}
 
 
 def parsed(paths):

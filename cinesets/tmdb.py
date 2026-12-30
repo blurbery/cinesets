@@ -118,12 +118,33 @@ class Client:
     def collection(self, cid):
         """{id: (title, release date)} for every film in the collection."""
         body = self.get(f"/collection/{cid}")
-        return {p["id"]: (str(p.get("title") or ""), str(p.get("release_date") or "")) for p in body.get("parts") or []
-                if isinstance(p, dict) and isinstance(p.get("id"), int) and not isinstance(p.get("id"), bool)}
+        parts = body.get("parts")
+        if not isinstance(parts, list) or not parts or body.get("id", cid) != cid:
+            raise Problem("TMDB returned an incomplete collection")
+        films = {}
+        for part in parts:
+            film = self._film(part)
+            films[part["id"]] = film
+        return films
+
+    @staticmethod
+    def _film(part):
+        if (not isinstance(part, dict) or type(part.get("id")) is not int or part["id"] <= 0
+                or not isinstance(part.get("title"), str) or not part["title"].strip()):
+            raise Problem("TMDB returned an incomplete film")
+        date = part.get("release_date") or ""
+        if date:
+            try:
+                date = datetime.date.fromisoformat(date).isoformat()
+            except (TypeError, ValueError):
+                raise Problem("TMDB returned an invalid release date")
+        return part["title"], date
 
     def movie(self, mid):
         body = self.get(f"/movie/{mid}")
-        return {mid: (str(body.get("title") or ""), str(body.get("release_date") or ""))}
+        if body.get("id") != mid:
+            raise Problem("TMDB returned the wrong film")
+        return {mid: self._film(body)}
 
     def check(self):
         """Raises Refused when TMDB turns the key down, Unreadable when TMDB can't be reached."""
@@ -135,7 +156,7 @@ def key_of(cfg):
 
 
 PAUSE = 300  # the dashboard leaves TMDB alone this long after it couldn't be read or refused the key
-_refused = False  # TMDB turned the key down this run: the rest of the run uses the shipped lists without asking
+_refused = False  # TMDB turned the key down this run: use saved copies or shipped lists without asking again
 _down_until = 0.0  # TMDB couldn't be read: until then, saved copies and the shipped lists are used without asking
 
 
@@ -157,17 +178,25 @@ def _give_up(patient, e):
           " the copies CineSets saved, or the lists that come with CineSets")
 
 
+def valid_copy(saved):
+    if not isinstance(saved, dict) or not isinstance(saved.get("at"), (int, float)):
+        return False
+    rows = saved.get("films")
+    return isinstance(rows, list) and bool(rows) and all(
+        isinstance(f, list) and len(f) == 3 and type(f[0]) is int and isinstance(f[1], str) and isinstance(f[2], str)
+        for f in rows)
+
+
 def _films(fetch, tmdb_id, path, ttl, patient=True):
     """{id: (title, date)} from the saved copy while it is fresh, else from TMDB (saved), else the stale copy with a
     note. Raises Problem when there is neither an answer nor a copy, and Refused whatever is saved. While TMDB is
     down (see _give_up) the saved copy is used however old it is, without asking."""
     saved = load_json(path, None)
-    ok = (isinstance(saved, dict) and isinstance(saved.get("at"), (int, float)) and isinstance(saved.get("films"), list)
-          and all(isinstance(f, list) and len(f) == 3 for f in saved["films"]))
+    ok = valid_copy(saved)
     films = {f[0]: (f[1], f[2]) for f in saved["films"]} if ok else None
     if films is not None and time.time() - saved["at"] < ttl:
         return films
-    if time.time() < _down_until:
+    if _refused or time.time() < _down_until:
         if films is None:
             raise Problem("TMDB couldn't be read")
         return films
@@ -194,7 +223,7 @@ def live_titles(coll, cfg, data_dir, patient=True, today=None):
     global _refused, _down_until
     titles = coll["titles"]
     key = key_of(cfg)
-    if not key or not coll.get("tmdb_collections") or _refused:
+    if not key or not coll.get("tmdb_collections"):
         return titles
     client, folder = Client(key, patient), os.path.join(data_dir, "tmdb")
     try:
@@ -210,7 +239,7 @@ def live_titles(coll, cfg, data_dir, patient=True, today=None):
         else:  # the dashboard keeps running: it tries again after a pause, or as soon as a new key is saved
             _down_until = time.time() + PAUSE
         print("TMDB refused the API key in config.yml (tmdb: api_key, or CINESETS_TMDB_API_KEY), so franchises use "
-              "the lists that come with CineSets. Check the key on themoviedb.org, Settings, API.")
+              "saved copies or the lists that come with CineSets. Check the key on themoviedb.org, Settings, API.")
         return titles
     except Problem as e:
         print(f"   {coll['key']}: {e}, so it uses the list that comes with CineSets")

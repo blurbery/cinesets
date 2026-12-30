@@ -27,6 +27,11 @@ class ServerError(RuntimeError):
         self.status = status
 
 
+class IncompleteRead(ServerError):
+    """A list the server didn't send in full: the same page twice, or fewer items than it counted. Nothing may be taken
+    out, claimed or given up on the strength of it, as what's missing from it may still be on the server."""
+
+
 def chunks(seq, n=40):
     seq = list(seq)
     for i in range(0, len(seq), n):

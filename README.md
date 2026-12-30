@@ -62,7 +62,10 @@ Synology.
 
 | Command | What it does |
 |---|---|
-| `./run.sh plan` | Dry run, shows what would change |
+| `./run.sh check` | Checks the connection, libraries, saved selections, schedule and source freshness |
+| `./run.sh plan` | Shows matches, creations and seasonal deletions. Existing membership stays unverified |
+| `./run.sh plan --details` | Compares live membership, library placement and poster changes without writing to the server |
+| `./run.sh apply --retry-failed` | Retries only the failed collections from the last Apply that are still picked |
 | `./run.sh apply` | Creates and updates the collections |
 | `./run.sh posters` | Makes the posters only, with preview sheets in `data/samples` |
 | `./run.sh web` | Opens the dashboard: pick collections, style the posters and choose their artwork |
@@ -70,11 +73,15 @@ Synology.
 | `./run.sh list` | Lists every section and collection with its key, and what's picked |
 | `./run.sh fonts` | Downloads the Japanese, Chinese and Korean font now, rather than the first time a poster needs it |
 | `./run.sh apply --reshuffle` | Picks new random artwork, or new mosaic tiles, for the posters (with `artwork: random` or `mosaic`) |
-| `./run.sh adopt --all` | Takes your collections back after a reinstall |
+| `./run.sh adopt --only KEY` | After a reinstall, take over one collection by name once you have checked it belongs to CineSets |
 | `./run.sh remove --only KEY` | Deletes a collection CineSets made (`--unpicked` for the ones you unpicked, `--all` for all of them) |
 | `./run.sh forget KEY` | Stops managing a collection and leaves it on your server as it is (`adopt` takes it back) |
 
-Most of them take `--only key1,key2` or `--group streaming`. `./run.sh --help` shows the rest.
+Most commands take `--only key1,key2` or `--group streaming`. For `remove`, use **one** of `--only`, `--group`,
+`--unpicked` or `--all`. An empty filter stops the command. `./run.sh --help` shows the rest.
+
+**Upgrading an existing installation?** If CineSets asks you to confirm an older ownership record, verify the
+server and follow the [upgrade instructions](docs/setup.md#confirming-an-existing-server) before applying.
 
 ## Dashboard
 
@@ -83,6 +90,10 @@ drag and resize the title and label (for every poster, a whole section or one co
 collection's artwork, set how many titles each collection holds, add MDBList lists or make new collections from
 them, preview every poster, then save and apply. It prints a sign-in link; `./run.sh web --demo` tries it with
 made-up artwork and no server.
+
+Open **Matches** to see what passed the minimum and why a title was left out. **Review changes** compares
+the saved picks with the server before you apply one collection, one section or any selection. The run log
+includes [recent runs and recovery](docs/dashboard.md#last-run-and-recovery).
 
 It listens on this machine only, needs you signed in and never shows your API key to the browser.
 The [dashboard tour](docs/screenshots.md) shows each part of it, and the [dashboard guide](docs/dashboard.md) covers

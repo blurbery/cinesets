@@ -12,7 +12,8 @@ import requests
 
 from cinesets import catalog, config
 from cinesets.engine import Engine
-from cinesets.store import load_json
+from cinesets.servers import IncompleteRead
+from cinesets.store import load_json, save_json
 from conftest import FakeJellyfin, FakeServer, Resp, seed_index
 
 FRANCHISE = """collections:
@@ -150,10 +151,12 @@ def test_server_skipping_additions_does_not_remove_old_titles(make_cfg, monkeypa
     assert eng.run("apply", colls, 8).failed == 1
     assert coll["members"] == ["old", "m1"]
     assert state(cfg)["m-bttf"]["count"] == 2
-    # The next run can finish once enough replacements have actually arrived.
+    # Reaching the minimum still leaves a replacement missing.
+    assert eng.run("apply", colls, 8).failed == 1
+    assert coll["members"] == ["old", "m1", "m2"]
+    assert state(cfg)["m-bttf"]["count"] == 3
     assert eng.run("apply", colls, 8).updated == 1
-    assert coll["members"] == ["m1", "m2"]
-    assert state(cfg)["m-bttf"]["count"] == 2
+    assert coll["members"] == ["m1", "m2", "m3"]
 
 
 def test_broken_backdrop_is_not_kept_and_poster_still_made(make_cfg):
@@ -191,11 +194,13 @@ def test_late_create_is_claimed_next_run(make_cfg):
         return real(method, path, **kw)
     srv.call = late
     eng.run("apply", catalog.load(cfg), 8)
-    assert not srv.collections and state(cfg)["m-bttf"]["pending"]["name"] == "Movies - Back to the Future"
-    late_id = srv.add_collection("Movies - Back to the Future", ["m1", "m2", "m3"])  # it appears later
+    asked = state(cfg)["m-bttf"]["pending"]["name"]
+    assert not srv.collections and asked.startswith("Movies - Back to the Future - CineSets ")
+    late_id = srv.add_collection(asked, ["m1", "m2", "m3"])                     # it appears later
     srv.call = real
     eng.run("apply", catalog.load(cfg), 8)
-    assert state(cfg)["m-bttf"]["id"] == late_id and srv.collections[late_id]["image"]
+    late = srv.collections[late_id]
+    assert state(cfg)["m-bttf"]["id"] == late_id and late["image"] and late["Name"] == "Movies - Back to the Future"
 
 
 def test_adopt_then_update(make_cfg):
@@ -372,13 +377,136 @@ def test_short_pages_do_not_cause_writes(make_cfg):
     assert srv.writes() == []          # all three titles were seen, so none is added again
 
 
-def test_a_server_that_ignores_paging_is_read_once_and_reported(make_cfg, capsys):
-    cfg, srv, eng = setup_run(make_cfg)
+@pytest.mark.parametrize("kind", ["emby", "jellyfin"])
+def test_a_server_that_ignores_paging_is_never_taken_for_the_whole_list(make_cfg, kind):
+    cfg, srv, eng = setup_run(make_cfg, kind)
     srv.page_cap, srv.ignore_start = 2, True
     cid = srv.add_collection("Collection", ["m1", "m2", "m3"])
-    assert srv.members(cid, "admin") == {"m1", "m2"}
+    with pytest.raises(IncompleteRead, match="sent the same page"):
+        srv.members(cid, "admin")
     assert len(item_reads(srv)) == 2   # it stopped instead of asking for the same page forever
-    assert "sent the same page" in capsys.readouterr().out
+    srv.page_cap, srv.count = None, 3  # but when that page held all it counted, nothing is missing
+    assert srv.members(cid, "admin") == {"m1", "m2", "m3"}
+
+
+# ------------------------------------------------------------ a library index that is whole, and this server's
+FILMS = [(i, n, y, "Movie", {}) for i, (n, y, k) in ITEMS.items() if k == "movie"]
+
+
+def indexed_run(make_cfg, monkeypatch, kind="emby"):
+    """An engine whose index comes from the fake server's own libraries."""
+    monkeypatch.setattr("cinesets.engine.time.sleep", lambda s: None)
+    cfg = make_cfg(kind, FRANCHISE)
+    srv = FakeServer(kind)
+    srv.add_library("Movies", FILMS)
+    srv.add_library("TV Shows", [])
+    return cfg, srv, Engine(cfg, srv)
+
+
+def index_file(cfg):
+    return load_json(os.path.join(cfg.path("data_dir"), "index.json"), None)
+
+
+@pytest.mark.parametrize("kind", ["emby", "jellyfin"])
+@pytest.mark.parametrize("trouble", ["same page", "short count"])
+def test_a_library_read_in_part_keeps_the_last_whole_index(make_cfg, monkeypatch, capsys, kind, trouble):
+    cfg, srv, eng = indexed_run(make_cfg, monkeypatch, kind)
+    colls = catalog.load(cfg)
+    assert eng.run("apply", colls, 2).ok
+    whole, real = index_file(cfg), srv.page
+
+    def part(rows, q):
+        if q.get("IncludeItemTypes") != "Movie":
+            return real(rows, q)
+        if trouble == "same page":
+            return Resp(data={"Items": rows[:2]})
+        start = int(q["StartIndex"])
+        return Resp(data={"Items": rows[:2][start:], "TotalRecordCount": 3})
+    srv.page = part
+    monkeypatch.setattr("cinesets.engine.INDEX_MAX_AGE", -1)
+    srv.calls.clear()
+    capsys.readouterr()
+    assert eng.run("apply", colls, 2).ok and srv.writes() == []
+    assert "Using the last complete library index, from " in capsys.readouterr().out
+    assert index_file(cfg) == whole and next(iter(srv.collections.values()))["members"] == ["m1", "m2", "m3"]
+    with pytest.raises(IncompleteRead):                # asked for by hand (cinesets index): say it didn't work
+        eng.get_index(force=True)
+    os.remove(eng.index_file)                          # and with nothing whole to go on, nothing is changed
+    assert not eng.run("apply", colls, 2).ok and srv.writes() == [] and index_file(cfg) is None
+
+
+def test_a_library_read_in_short_pages_is_whole(make_cfg, monkeypatch):
+    cfg, srv, eng = indexed_run(make_cfg, monkeypatch)
+    srv.page_cap = 1
+    assert len(eng.get_index()["items"]) == 3
+
+
+@pytest.mark.parametrize("kind", ["emby", "jellyfin"])
+def test_collections_listed_in_part_change_nothing(make_cfg, monkeypatch, kind):
+    """A collection missing from half a list looked deleted, so it was made again."""
+    cfg, srv, eng = indexed_run(make_cfg, monkeypatch, kind)
+    colls = catalog.load(cfg)
+    srv.add_collection("Somebody's list")
+    assert eng.run("apply", colls, 2).created == 1
+    before = state(cfg)
+    srv.page_cap, srv.ignore_start = 1, True           # only somebody's list comes back, over and over
+    srv.calls.clear()
+    assert eng.run("apply", colls, 2).stopped and srv.writes() == [] and state(cfg) == before
+    with pytest.raises(IncompleteRead):
+        eng.remove(["m-bttf"], colls)
+    assert srv.writes() == [] and state(cfg) == before
+
+
+@pytest.mark.parametrize("change", ["libraries", "order", "made again", "server", "old version"])
+def test_an_index_made_from_something_else_is_read_again(make_cfg, monkeypatch, change):
+    cfg, srv, eng = indexed_run(make_cfg, monkeypatch)
+    srv.server_id = "server-a"
+    srv.add_library("Selected", [("n1", "Another Film", 2020, "Movie", {})])
+    eng.get_index()
+    built = index_file(cfg)
+    assert eng.get_index(strict=True) == built         # nothing changed, so it is kept
+    if change == "libraries":
+        cfg["libraries"][0]["name"] = "Selected"
+    elif change == "order":
+        cfg["libraries"].reverse()
+    elif change == "made again":                       # same name, new library: its titles have new ids
+        srv.libraries["Movies"] = "lib-9"
+        srv.items["m1"]["lib"] = "lib-9"
+    elif change == "server":
+        srv.server_id = "server-b"
+    else:
+        save_json(eng.index_file, {k: v for k, v in built.items() if k != "source"})
+    index = Engine(cfg, srv).get_index(strict=True)
+    assert index["built"] != built["built"] and index == index_file(cfg)
+    assert set(index["items"]) == {"libraries": {"n1"}, "made again": {"m1"}}.get(change, {"m1", "m2", "m3"})
+
+
+def test_a_new_address_for_the_same_server_keeps_the_index(make_cfg, monkeypatch):
+    cfg, srv, eng = indexed_run(make_cfg, monkeypatch)
+    srv.server_id = "server-a"
+    built = eng.get_index()["built"]
+    cfg["server"]["url"] = "http://192.0.2.20:8096"
+    assert eng.get_index()["built"] == built and index_file(cfg)["source"]["server"]["url"] == "http://192.0.2.20:8096"
+
+
+def test_a_failed_refresh_leaves_no_half_index(make_cfg, monkeypatch):
+    cfg, srv, eng = indexed_run(make_cfg, monkeypatch)
+    cfg["libraries"][1]["name"] = "Gone"
+    with pytest.raises(SystemExit, match="library 'Gone' not found"):
+        eng.get_index()
+    assert index_file(cfg) is None and not item_reads(srv)   # found out before reading any library
+
+
+def test_an_index_that_fits_needs_no_server_to_show(make_cfg):
+    """The dashboard opens, and plan says what matched, with the server down."""
+    cfg, srv, eng = setup_run(make_cfg)
+
+    def down(*a, **kw):
+        raise requests.ConnectionError("simulated")
+    srv.call = down
+    assert len(eng.get_index()["items"]) == len(ITEMS)
+    with pytest.raises(requests.ConnectionError):
+        eng.get_index(strict=True)
 
 
 # ---------------------------------------------------------------- poster settings and random artwork

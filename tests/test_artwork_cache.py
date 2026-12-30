@@ -24,7 +24,7 @@ def dashboard(make_cfg, monkeypatch):
     try:
         app.index["movie"]["imdb"].update({f"tt{i}": f"m{i}" for i in range(1, 4)})
         rows = [{"mediatype": "movie", "imdb_id": f"tt{i}"} for i in range(1, 4)]
-        monkeypatch.setattr("cinesets.engine.fetch_list", lambda slug, data: rows)
+        monkeypatch.setattr("cinesets.engine.fetch_list", lambda slug, data, patient=True: rows)
         yield app
     finally:
         app.close()

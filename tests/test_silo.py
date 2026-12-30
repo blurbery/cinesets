@@ -11,11 +11,12 @@ import json
 from urllib.parse import parse_qs, urlparse
 
 import pytest
+import requests
 from PIL import Image
 
-from cinesets import catalog, cli, config
+from cinesets import activity, catalog, cli, config, review
 from cinesets.engine import Engine
-from cinesets.servers import ServerError, silo
+from cinesets.servers import IncompleteRead, ServerError, silo
 from cinesets.store import load_json
 
 KEY = "sa_test"
@@ -100,6 +101,8 @@ class FakeSilo:
         self.not_admin = False
         self.no_poster = {"movie-imdb-tt0133093"}   # a title Silo has no poster for
         self.card_ids = False                       # builds from 6 November 2026 put provider ids on catalog cards
+        self.batches = True                         # builds from 21 December 2026 look titles up in batches
+        self.server_id = None                       # builds from 20 September 2026 have an id of their own
 
     def add_collection(self, title, lib, kind="manual"):
         cid = str(self.next_id)
@@ -111,7 +114,7 @@ class FakeSilo:
         return cid
 
     def writes(self):
-        return [c for c in self.calls if c[0] != "GET"]
+        return [c for c in self.calls if c[0] != "GET" and c[1] != "/catalog/items/batch"]  # that one only reads
 
     @staticmethod
     def page(rows, q, size=2):
@@ -144,6 +147,14 @@ class FakeSilo:
                      **(it["ids"] if self.card_ids else {})}
                     for cid, it in self.items.items() if it["lib"] == q["library_id"] and cid.startswith(typ)]
             return Resp(data=self.page(rows, q))
+        if path == "/system/identity" and self.server_id:
+            return Resp(data={"server_id": self.server_id})
+        if path == "/catalog/items/batch" and method == "POST":
+            if not self.batches:
+                return problem(405, "method not allowed")
+            assert headers.get("X-Profile-Id") == "77" and 0 < len(json["ids"]) <= 100 == max(100, len(set(json["ids"])))
+            return Resp(data={"items": [{"content_id": i} for i in json["ids"] if i in self.items],
+                              "missing_ids": [i for i in json["ids"] if i not in self.items]})
         if parts[:2] == ["catalog", "items"]:
             it = self.items.get(parts[2])
             if not it:
@@ -286,7 +297,7 @@ def test_apply_makes_manual_collections_in_the_libraries_of_their_type(silo_run)
     assert sorted(drama["items"].values()) == [0, 1, 2]
     assert bttf["poster"] and drama["poster"] and Image.open(io.BytesIO(drama["poster"])).size[0] > 64
     # the genres came with the titles, so leaving the talk show out took no requests beyond the one id lookup per show
-    assert len([c for c in fake.calls if c[1].startswith("/catalog/items/") and "?" not in c[1]]) == len(SHOWS)
+    assert len([c for c in fake.calls if c[0] == "GET" and c[1].startswith("/catalog/items/") and "?" not in c[1]]) == len(SHOWS)
     st = load_json(eng.state_file, {})
     assert st["m-bttf"]["id"] == bttf["id"] and st["s-drama"]["poster"]
 
@@ -351,14 +362,16 @@ def test_silo_says_why_it_refused(silo_run):
     assert srv.problem(Resp(409, {"title": "Conflict", "detail": "Not a manual collection"})) == "Not a manual collection"
 
 
-def test_titles_silo_no_longer_has_are_skipped(silo_run, capsys):
+@pytest.mark.parametrize("batches", [True, False])
+def test_titles_silo_no_longer_has_are_left_out_before_anything_is_made(silo_run, batches):
+    silo_run.fake.batches = batches
     cfg, srv, eng = silo_run()
     eng.get_index()
     del silo_run.fake.items["series-tmdb-95396"]           # gone since the index was built
     eng.run("apply", catalog.load(cfg), 2)
     drama = by_slug(silo_run.fake, "cinesets-s-drama")
     assert set(drama["items"]) == {"series-tvdb-305288", "series-tvdb-121361"}
-    assert "1 titles were not in Silo any more" in capsys.readouterr().out
+    assert not [c for c in silo_run.fake.writes() if "series-tmdb-95396" in c[1]]
 
 
 def test_busy_answers_are_retried(silo_run):
@@ -566,16 +579,37 @@ def test_a_collection_in_several_libraries_moves_to_its_own(silo_run, monkeypatc
     assert fake.writes() == []
 
 
-def test_an_install_without_the_library_record_makes_it(silo_run, monkeypatch):
+def test_which_library_a_title_is_in_comes_with_the_index(silo_run, monkeypatch):
     lists_by_slug(monkeypatch, silo_run.rows)
     cfg, srv, eng = silo_run(MIXED, THREE_LIBRARIES)
-    eng.get_index()
-    import os
-    os.remove(srv.where_file)                      # an index built by a version that kept no record
-    cfg, srv, eng = silo_run(MIXED, THREE_LIBRARIES)
+    assert eng.get_index()["items"]["movie-tmdb-129"]["l"] == ["4"]
+    cfg, srv, eng = silo_run(MIXED, THREE_LIBRARIES)      # another process, which reads the index from disk
+    silo_run.fake.calls.clear()
     eng.run("apply", catalog.load(cfg), 2)
     assert by_slug(silo_run.fake, "cinesets-m-ghibli")["library_ids"] == ["4"]
-    assert load_json(srv.where_file, {})["movie-tmdb-129"] == ["4"]
+    assert not [c for c in silo_run.fake.calls if c[1].startswith("/catalog?")]
+
+
+def test_a_refresh_that_fails_part_way_moves_and_removes_nothing(silo_run, monkeypatch):
+    """Which library each title is in used to be saved as each library was read, ahead of an index that never came."""
+    lists_by_slug(monkeypatch, silo_run.rows)
+    cfg, srv, eng = silo_run(MIXED, THREE_LIBRARIES)
+    colls = catalog.load(cfg)
+    assert eng.run("apply", colls, 2).ok
+    held = {c["slug"]: (c["library_ids"], dict(c["items"])) for c in silo_run.fake.collections.values()}
+    cfg, srv, eng = silo_run(MIXED, THREE_LIBRARIES)
+    real = srv.get
+
+    def part(path, **kw):
+        page = real(path, **kw)
+        if path.startswith("/catalog?library_id=4"):       # Movies is read again, then Movies Anime goes round in circles
+            page = {"items": page["items"][:1], "page": {"has_more": True, "next_cursor": "0"}}
+        return page
+    srv.get = part
+    monkeypatch.setattr("cinesets.engine.INDEX_MAX_AGE", -1)
+    silo_run.fake.calls.clear()
+    assert eng.run("apply", colls, 2).ok and silo_run.fake.writes() == []
+    assert {c["slug"]: (c["library_ids"], dict(c["items"])) for c in silo_run.fake.collections.values()} == held
 
 
 def test_a_collection_moves_out_of_the_first_library_only_when_it_is_clearly_themed(silo_run, monkeypatch):
@@ -597,16 +631,18 @@ def test_a_collection_moves_out_of_the_first_library_only_when_it_is_clearly_the
     assert mixed["library_ids"] == ["1"] and set(mixed["items"]) == {"movie-tmdb-105"}   # half and half: the first library
 
 
-def test_a_page_silo_sends_twice_is_read_once(silo_run, capsys):
+@pytest.mark.parametrize("cursor, why", [("same", "same page twice"), (None, "no way to read on")])
+def test_a_list_silo_does_not_send_to_its_end_is_not_used(silo_run, cursor, why):
     cfg, srv, eng = silo_run()
     pages = []
 
     def get(path, **kw):
         pages.append(path)
-        return {"items": [{"id": len(pages)}], "page": {"has_more": True, "next_cursor": "same"}}
+        return {"items": [{"id": len(pages)}], "page": {"has_more": True, "next_cursor": cursor}}
     srv.get = get
-    assert srv.pages("/admin/collections") == [{"id": 1}, {"id": 2}]   # the first page, then the repeat, then stop
-    assert len(pages) == 2 and "same page" in capsys.readouterr().out
+    with pytest.raises(IncompleteRead, match=why):
+        srv.pages("/admin/collections")
+    assert len(pages) == (2 if cursor else 1)              # it stopped instead of going round forever
 
 
 def test_missing_replacement_in_silo_keeps_old_member(silo_run):
@@ -617,6 +653,321 @@ def test_missing_replacement_in_silo_keeps_old_member(silo_run):
     # One show disappears from Silo after indexing, and another leaves the upstream list.
     del silo_run.fake.items["series-tmdb-95396"], drama["items"]["series-tmdb-95396"]
     silo_run.rows.pop(0)
-    assert eng.run("apply", colls, 2).failed == 1
+    silo_run.fake.calls.clear()
+    assert eng.run("apply", colls, 2).below == 1 and silo_run.fake.writes() == []
     assert set(drama["items"]) == {"series-tvdb-305288", "series-tvdb-121361"}
     assert load_json(eng.state_file, {})["s-drama"]["count"] == 2
+
+
+def going(srv, *items):
+    """These titles are deleted from Silo just after CineSets has checked they are there."""
+    alive, fake = srv.alive, srv.session
+
+    def then_gone(ids):
+        found = alive(ids)
+        for i in items:
+            fake.items.pop(i, None)
+        return found
+    srv.alive = then_gone
+
+
+def test_a_title_that_goes_while_it_is_added_keeps_the_old_members(silo_run, capsys):
+    cfg, srv, eng = silo_run()
+    colls = catalog.load(cfg)
+    eng.run("apply", colls, 2)
+    drama = by_slug(silo_run.fake, "cinesets-s-drama")
+    del drama["items"]["series-tmdb-95396"]
+    silo_run.rows.pop(0)
+    going(srv, "series-tmdb-95396")
+    assert eng.run("apply", colls, 2).blocked == 1 and "1 titles were not in Silo any more" in capsys.readouterr().out
+    assert set(drama["items"]) == {"series-tvdb-305288", "series-tvdb-121361"}
+
+
+# ---------------------------------------------------------------- writes that stop part way
+def failing(fake, when, answer):
+    """Silo gives `answer` (an exception is raised, after the request went through) for requests `when` picks.
+    Returns a function that ends it."""
+    real = fake.request
+
+    def request(method, url, **kw):
+        if not when(method, urlparse(url).path[len("/api/v2"):], kw.get("json")):
+            return real(method, url, **kw)
+        if isinstance(answer, Exception):
+            real(method, url, **kw)
+            raise answer
+        return answer
+    fake.request = request
+    return lambda: setattr(fake, "request", real)
+
+
+def creates(fake):
+    return [c for c in fake.calls if c[:2] == ("POST", "/admin/collections")]
+
+
+def test_a_collection_is_on_record_before_its_titles_go_in(silo_run):
+    cfg, srv, eng = silo_run()
+    fake, colls = silo_run.fake, catalog.load(cfg)[:1]
+    mend = failing(fake, lambda m, p, j: m == "PUT" and "/items/" in p, problem(429, "slow down"))
+    assert eng.run("apply", colls, 2).stopped
+    (made,) = fake.collections.values()
+    assert load_json(eng.state_file, {})["m-bttf"]["id"] == made["id"] and not made["items"]
+    mend()
+    assert eng.run("apply", colls, 2).ok
+    assert len(creates(fake)) == 1 and list(fake.collections) == [made["id"]]
+    assert len(made["items"]) == 3 and made["title"] == "Movies - Back to the Future" and made["poster"]
+
+
+def test_a_create_whose_answer_was_lost_is_finished_not_repeated(silo_run):
+    cfg, srv, eng = silo_run()
+    fake, colls = silo_run.fake, catalog.load(cfg)[:1]
+    mend = failing(fake, lambda m, p, j: m == "POST" and p == "/admin/collections", requests.Timeout("simulated"))
+    assert eng.run("apply", colls, 2).stopped
+    mend()
+    assert eng.run("apply", colls, 2).ok
+    assert len(fake.collections) == 1 and len(by_slug(fake, "cinesets-m-bttf")["items"]) == 3
+
+
+def test_a_create_silo_turns_down_leaves_nothing_pending(silo_run):
+    cfg, srv, eng = silo_run()
+    fake, colls = silo_run.fake, catalog.load(cfg)[:1]
+    mend = failing(fake, lambda m, p, j: m == "POST" and p == "/admin/collections", problem(422, "no"))
+    assert not eng.run("apply", colls, 2).ok and "pending" not in load_json(eng.state_file, {})["m-bttf"]
+    mend()
+    assert eng.run("apply", colls, 2).created == 1
+
+
+def test_a_name_that_differs_only_by_its_capitals_is_found_before_anything_is_made(silo_run, capsys):
+    """Silo would only turn it down when the new collection gets its own name, with the collection already there."""
+    cfg, srv, eng = silo_run()
+    fake = silo_run.fake
+    theirs = fake.add_collection("movies - back to the FUTURE", "1")
+    assert not eng.run("apply", catalog.load(cfg)[:1], 2).ok
+    assert "already exists in that library" in capsys.readouterr().out and list(fake.collections) == [theirs]
+    assert "pending" not in load_json(eng.state_file, {})["m-bttf"]
+    fake.collections[theirs]["library_ids"] = ["4"]        # another library is no trouble
+    assert eng.run("apply", catalog.load(cfg)[:1], 2).created == 1
+
+
+@pytest.mark.parametrize("batches", [True, False])
+def test_a_collection_whose_titles_have_all_gone_is_not_made(silo_run, batches):
+    silo_run.fake.batches = batches
+    cfg, srv, eng = silo_run()
+    eng.get_index()
+    for item, _, _ in MOVIES[1:3]:
+        del silo_run.fake.items[item]
+    assert eng.run("apply", catalog.load(cfg)[:1], 2).below == 1          # one of the two it needs
+    assert not silo_run.fake.collections and not creates(silo_run.fake)
+
+
+def test_an_older_silo_is_asked_about_each_title_once_a_run(silo_run):
+    silo_run.fake.batches = False
+    cfg, srv, eng = silo_run()
+    fake, asked = silo_run.fake, ["movie-tmdb-105", "movie-tmdb-165", "gone"]
+    srv.list_collections()
+    fake.calls.clear()
+    assert srv.alive(asked) == srv.alive(asked) == {"movie-tmdb-105", "movie-tmdb-165"}
+    assert len([c for c in fake.calls if c[0] == "POST"]) == 1 and len([c for c in fake.calls if "105" in c[1]]) == 1
+    del fake.items["movie-tmdb-105"]
+    srv.list_collections()                                  # the next run looks again
+    assert srv.alive(asked) == {"movie-tmdb-165"}
+
+
+TO_ANIME = [{"mediatype": "movie", "id": i} for i in (129, 128, 4935)]
+
+
+@pytest.fixture
+def moving(silo_run, monkeypatch):
+    """m-picks lives in Movies with three titles, and its list now has three from Movies Anime."""
+    lists_by_slug(monkeypatch, silo_run.rows)
+    cfg, srv, eng = silo_run(MIXED, THREE_LIBRARIES)
+    picks = [c for c in catalog.load(cfg) if c["key"] == "m-picks"]
+    assert eng.run("apply", picks, 2).ok
+    box = by_slug(silo_run.fake, "cinesets-m-picks")
+    monkeypatch.setattr("cinesets.engine.fetch_list", lambda slug, data: TO_ANIME)
+    return silo_run.fake, srv, box, dict(box["items"]), lambda: eng.run("apply", picks, 2)
+
+
+@pytest.mark.parametrize("mode", ["reviewed", "scheduled", "direct"])
+def test_move_keeps_old_library_if_one_replacement_is_missing(moving, monkeypatch, mode):
+    fake, srv, box, old, run = moving
+    engine = Engine(srv.cfg, srv)
+    coll = next(c for c in catalog.load(srv.cfg) if c["key"] == "m-picks")
+    monkeypatch.setattr(activity, "sources", lambda *a: [{"name": "Test list", "stale": False}])
+    if mode == "reviewed":
+        result, engine.approval = review.batch(engine, [coll], 2)
+        assert result.updated == 1 and result.rows["m-picks"]["move"]
+    engine.scheduled = mode == "scheduled"
+    add = srv.add_items
+    monkeypatch.setattr(srv, "add_items", lambda cid, ids: add(cid, ids[:-1]))
+    assert engine.run("apply", [coll], 2).blocked == 1
+    assert box["library_ids"] == ["1"] and set(old) <= set(box["items"])
+    snap = activity.snapshots(engine.data)[0]
+    assert len(review.restore(engine, coll, snap["token"], False)["remove"]) == 2
+
+
+@pytest.mark.parametrize("stage", ["attach", "add", "detach", "remove"])
+@pytest.mark.parametrize("reapplied", [True, False])
+def test_restore_can_resume_an_interrupted_library_move(moving, monkeypatch, stage, reapplied):
+    fake, srv, box, old, run = moving
+    assert run().ok
+    engine = Engine(srv.cfg, srv)
+    coll = next(c for c in catalog.load(srv.cfg) if c["key"] == "m-picks")
+    token = activity.snapshots(engine.data)[0]["token"]
+    method = {"add": "add_items", "remove": "remove_items"}.get(stage, "restore_placement")
+    real = getattr(srv, method)
+
+    def interrupt(cid, values):
+        result = real(cid, values)
+        if stage != "detach" or values == ["1"]:
+            raise ServerError("lost reply", 503)
+        return result
+
+    with monkeypatch.context() as m:
+        m.setattr(srv, method, interrupt)
+        with pytest.raises(ServerError):
+            review.restore(engine, coll, token, True)
+    before = list(box["library_ids"])
+    box["library_ids"].append("other")
+    fake.calls.clear()
+    with pytest.raises(ValueError, match="later edits"):
+        review.restore(engine, coll, token, True)
+    assert not fake.writes()
+    box["library_ids"] = before
+    if reapplied:
+        assert run().ok
+    restarted = Engine(srv.cfg, srv)
+    preview = review.restore(restarted, coll, token, False)
+    review.restore(restarted, coll, token, True, preview["revision"])
+    assert box["library_ids"] == ["1"] and set(box["items"]) == set(old)
+
+
+def test_order_is_frozen_before_the_first_write(silo_run, monkeypatch):
+    cfg, srv, engine = silo_run()
+    colls = catalog.load(cfg)
+    upload = srv.upload_poster
+
+    def change_file(*args):
+        with open(cfg.path("collections_file"), "w") as f:
+            f.write("collections: [broken")
+        return upload(*args)
+
+    monkeypatch.setattr(srv, "upload_poster", change_file)
+    result = engine.run("apply", colls, 2)
+    assert result.ok and result.created and activity.history(engine.data)[0]["ok"]
+
+
+def test_a_move_keeps_the_old_library_until_the_new_titles_are_in(moving):
+    fake, srv, box, old, run = moving
+    seen, real = [], srv.add_items
+    srv.add_items = lambda cid, ids: seen.append(list(box["library_ids"])) or real(cid, ids)
+    assert run().ok and seen == [["1", "4"]]
+    assert box["library_ids"] == ["4"] and set(box["items"]) == {"movie-tmdb-129", "movie-tmdb-128", "movie-tmdb-4935"}
+    fake.calls.clear()
+    assert run().ok and fake.writes() == []
+
+
+def test_a_move_without_enough_titles_there_changes_nothing(moving):
+    fake, srv, box, old, run = moving
+    del fake.items["movie-tmdb-129"], fake.items["movie-tmdb-128"]
+    fake.calls.clear()
+    assert run().below == 1 and fake.writes() == [] and box["library_ids"] == ["1"] and box["items"] == old
+
+
+def test_a_move_whose_titles_go_part_way_is_put_back(moving):
+    fake, srv, box, old, run = moving
+    going(srv, "movie-tmdb-129", "movie-tmdb-128")
+    assert run().blocked == 1
+    assert box["library_ids"] == ["1"] and box["id"] in fake.order["1"] and box["id"] not in fake.order["4"]
+    assert set(old) <= set(box["items"])                    # none of its titles were taken out
+
+
+@pytest.mark.parametrize("stage", ["widen", "titles", "narrow"])
+def test_an_interrupted_move_is_finished_by_the_next_run(moving, stage):
+    """Whatever stops it, the collection is still in its old library too, and nothing more is written."""
+    fake, srv, box, old, run = moving
+    when = {"widen": lambda m, p, j: m == "PATCH" and (j or {}).get("library_ids") == ["1", "4"],
+            "titles": lambda m, p, j: m == "PUT" and "/items/" in p,
+            "narrow": lambda m, p, j: m == "PATCH" and (j or {}).get("library_ids") == ["4"]}[stage]
+    # the first change goes through and only its answer is lost; the others are turned away
+    mend = failing(fake, when, requests.Timeout("simulated") if stage == "widen" else problem(429, "slow down"))
+    assert run().stopped
+    assert "1" in box["library_ids"] and set(old) <= set(box["items"])
+    mend()
+    assert run().ok
+    assert box["library_ids"] == ["4"] and set(box["items"]) == {"movie-tmdb-129", "movie-tmdb-128", "movie-tmdb-4935"}
+
+
+def test_silos_own_id_ties_the_data_folder_to_it(silo_run):
+    silo_run.fake.server_id = "3f2a9d5e"
+    cfg, srv, eng = silo_run()
+    assert eng.run("apply", catalog.load(cfg), 2).created == 2
+    assert load_json(eng.server_file, None) == {"type": "silo", "url": "http://127.0.0.1:8096", "id": "3f2a9d5e"}
+    silo_run.fake.server_id = "another"
+    silo_run.fake.calls.clear()
+    assert eng.run("apply", catalog.load(cfg), 2).stopped and silo_run.fake.writes() == []
+
+
+# ---------------------------------------------------------------- the page order, and collections left out of it
+ORDERED = "collections:\n" + "".join(f"""  - key: m-{key}
+    group: universes
+    type: movie
+    title: {key.title()}
+    min: 2
+    titles: [["Back to the Future", 1985], ["Back to the Future Part II", 1989]]
+""" for key in ("one", "two", "three"))
+
+
+def test_unpicked_and_personal_collections_keep_their_places(silo_run):
+    fake = silo_run.fake
+    cfg, srv, eng = silo_run(ORDERED)
+    colls = catalog.load(cfg)
+    assert eng.run("apply", colls, 2).created == 3
+    one, two, three = (by_slug(fake, f"cinesets-m-{k}")["id"] for k in ("one", "two", "three"))
+    theirs = fake.add_collection("Somebody's list", "1")
+    ranked = [by_slug(fake, f"cinesets-{c['key']}")["id"] for c in sorted(colls, key=lambda c: c["sort"])]
+    first, last = [i for i in ranked if i != two]
+    fake.order["1"] = [two, last, theirs, first]
+    cfg["collections"]["exclude"] = ["m-two"]
+    picked = catalog.picked(cfg, colls)
+    assert eng.run("apply", [c for c in picked if c["key"] == "m-one"], 2).ok    # a job for one still orders its peers
+    assert fake.order["1"] == [two, first, theirs, last]
+
+
+# ---------------------------------------------------------------- artwork, and whose trouble it is
+def test_storage_trouble_costs_a_picture_not_the_run(silo_run, monkeypatch, capsys):
+    cfg, srv, eng = silo_run()
+    for answer in (Resp(503), Resp(429), Resp(403), requests.ConnectionError("simulated")):
+        def get(url, **kw):
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+        monkeypatch.setattr(silo.requests, "get", get)
+        with pytest.raises(ServerError) as e:
+            srv.backdrop_image("movie-tmdb-105")
+        assert e.value.status is None
+    result = eng.run("apply", catalog.load(cfg), 2)
+    assert result.ok and result.created == 2 and "using a plain background" in capsys.readouterr().out
+
+
+def test_silo_asking_for_a_rest_while_artwork_is_read_stops_the_run(silo_run):
+    cfg, srv, eng = silo_run()
+    eng.get_index()
+    failing(silo_run.fake, lambda m, p, j: m == "GET" and p.startswith("/catalog/items/"), problem(429, "slow down"))
+    result = eng.run("apply", catalog.load(cfg), 2)
+    assert "slow down" in result.stopped and silo_run.fake.writes() == []
+
+
+def test_review_matches_and_live_titles_in_the_same_library(silo_run, monkeypatch):
+    from cinesets import review
+    lists_by_slug(monkeypatch, silo_run.rows)
+    cfg, server, eng = silo_run(MIXED, THREE_LIBRARIES)
+    coll = next(c for c in catalog.load(cfg) if c["key"] == "m-picks")
+    detail = {}
+    ids, _, _ = eng.resolve(coll, eng.get_index(), detail)
+    assert detail["outside"] == 1 and detail["final"] == len(ids) == 3
+    plan, proof = review.batch(eng, [coll], 2)
+    assert len(plan.rows["m-picks"]["add"]) == 3
+    assert not [path for method, path in silo_run.fake.calls if method != "GET" and path != "/catalog/items/batch"]
+    eng.approval = proof
+    assert eng.run("apply", [coll], 2).ok
+    assert set(by_slug(silo_run.fake, "cinesets-m-picks")["items"]) == set(ids)

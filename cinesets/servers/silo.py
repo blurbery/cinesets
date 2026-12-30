@@ -23,7 +23,7 @@ from urllib3.util import parse_url
 
 from .. import __version__
 from ..store import load_json, save_json
-from . import ServerError, public_info, send, verify_setting, warn_plain_http
+from . import BUSY, IncompleteRead, ServerError, public_info, send, verify_setting, warn_plain_http
 from .base import Server
 
 PAGE = 200            # the most Silo sends in one page
@@ -96,6 +96,8 @@ def _own_api(url, verify=True):
 
 class SiloServer(Server):
     TYPE = "silo"
+    ORDER_COLLECTIONS = True
+    MEMBERSHIP_BATCH = 1
     KEY_PAGE = "Admin > API keys"
     SETUP_NOTE = ("CineSets needs a Silo API key that belongs to an administrator and has no scopes. Make one under "
                   "Admin > API keys (name it CineSets).")
@@ -131,12 +133,15 @@ class SiloServer(Server):
         self.session.headers.update({"accept": "application/json", "Authorization": f"Bearer {srv['api_key']}",
                                      "User-Agent": f"CineSets/{__version__} (+https://github.com/blurbery/cinesets)"})
         self.ids_file = os.path.join(cfg.path("data_dir"), "silo-ids.json")
-        self.where_file = os.path.join(cfg.path("data_dir"), "silo-libraries.json")
         self._profile = None
         self._folders = None
-        self._where = None      # content id -> the libraries it is in, kept with the index
+        self._where = {}        # content id -> the libraries it is in, from the library index
         self._home = {}         # collection key -> the library it lives in
         self._attached = {}     # collection id -> its libraries, as Silo has them
+        self._moving = {}       # collection id -> the libraries it had before prepare()
+        self._titles = {}       # collection id -> its name
+        self._batch = True      # whether this Silo looks titles up in batches (builds from 21 December 2026)
+        self._here = set()      # titles looked up one at a time this run and found
         self._next = {}         # collection id -> the position the next added title gets
 
     # ------------------------------------------------------------ requests
@@ -207,19 +212,19 @@ class SiloServer(Server):
         return r, took
 
     def pages(self, path, **kw):
-        """Every item of a paged list. If Silo ever hands back a cursor it gave before, reading stops there rather than
-        going round forever."""
+        """Every item of a paged list, or IncompleteRead if Silo hands back a cursor it gave before, or says there is
+        more without saying where."""
         out, cursor, used = [], None, set()
         while True:
             sep = "&" if "?" in path else "?"
             page = self.get(path + (f"{sep}cursor={quote(cursor, safe='')}" if cursor else ""), **kw)
             out += page.get("items") or []
             cursor = (page.get("page") or {}).get("next_cursor")
-            if not (page.get("page") or {}).get("has_more") or not cursor:
+            if not (page.get("page") or {}).get("has_more"):
                 return out
-            if cursor in used:
-                print(f"   Silo sent the same page of {path.split('?')[0]} twice; anything after it was not read")
-                return out
+            if not cursor or cursor in used:
+                raise IncompleteRead(f"Silo didn't send all of {path.split('?')[0]} (it "
+                                     f"{'sent the same page twice' if cursor else 'gave no way to read on'})")
             used.add(cursor)
 
     def profile(self):
@@ -239,6 +244,15 @@ class SiloServer(Server):
         self.get("/admin/collections/capabilities")  # a clear refusal now if the key isn't an administrator's
         return None
 
+    def identity(self):
+        """Silo's server id (builds from 20 September 2026), kept across addresses, restarts and restores."""
+        try:
+            return self.get("/system/identity").get("server_id") or None
+        except ServerError as e:
+            if e.status != 404:
+                raise
+            return None
+
     # ------------------------------------------------------------ libraries and titles
     def libraries(self):
         return self.pages("/libraries")
@@ -255,9 +269,12 @@ class SiloServer(Server):
         return [(lib["name"], kind) for lib, kind in libs]
 
     def library_folders(self):
-        if self._folders is None:
-            self._folders = {lib["name"]: str(lib["id"]) for lib in self.libraries()}
+        self._folders = {lib["name"]: str(lib["id"]) for lib in self.libraries()}
         return self._folders
+
+    def folders(self):
+        """library_folders(), asked for once."""
+        return self.library_folders() if self._folders is None else self._folders
 
     def library_items(self, folder, kind, name):
         typ = "movie" if kind == "movie" else "series"
@@ -279,39 +296,24 @@ class SiloServer(Server):
                         "backdrop": bool(c.get("backdrop_url") or c.get("backdrop_thumbhash")),
                         "poster": bool(c.get("poster_url") or c.get("poster_thumbhash")),
                         "genres": c.get("genres") or []})
-        if self._where is None or name == self.cfg["libraries"][0]["name"]:  # a new index starts the record afresh
-            self._where = {}
-        for it in out:
-            self._where.setdefault(it["id"], []).append(folder)
-        save_json(self.where_file, self._where)
         if kind == "show":
             self.add_show_ids([it for it in out if it["id"] not in carded], name)
         return out
 
-    def where(self):
-        """content id -> the libraries it is in. Written with the index; made here if an older install has none."""
-        if self._where is None:
-            self._where = load_json(self.where_file, None)
-        if self._where is None:
-            self._where = {}
-            for lib in self.cfg["libraries"]:
-                folder = self.library_folders().get(lib["name"])
-                typ = "movie" if lib["type"] == "movie" else "series"
-                if folder:
-                    for c in self.pages(f"/catalog?library_id={quote(folder)}&type={typ}&sort=title&skip_total=true"
-                                        f"&image_size=small&limit={PAGE}", headers=self.profile()):
-                        self._where.setdefault(c["content_id"], []).append(folder)
-            save_json(self.where_file, self._where)
-        return self._where
+    def use_index(self, index):
+        """Which libraries each title is in comes with the index, so a refresh that fails part way changes neither."""
+        self._where = {i: it.get("l") or () for i, it in index["items"].items()}
+        self._home.clear()
+        self._here.clear()
 
     def narrow(self, coll, ids):
         """A collection lives in one library, picked from where its titles are, so it works whatever the libraries are
         called: the library that holds at least two thirds of them (an anime or an international collection, say),
         or else the first library of its type in config.yml that has any (a title in several counts for the first
         listed). Only titles in that library go in it."""
-        folders = self.library_folders()
+        folders = self.folders()
         libs = [folders[x["name"]] for x in self.cfg["libraries"] if x["type"] == coll["kind"] and x["name"] in folders]
-        where = self.where()
+        where = self._where
         votes = Counter(next((lib for lib in libs if lib in where.get(i, ())), None) for i in ids)
         votes.pop(None, None)
         if not votes:
@@ -362,8 +364,27 @@ class SiloServer(Server):
         return out
 
     def alive(self, ids):
-        # Silo answers 404 when a title that has gone is added, and add_items skips those
-        return set(ids)
+        ids = list(ids)
+        if self._batch and ids:
+            try:
+                got = self.call("POST", "/catalog/items/batch", json={"ids": ids}, headers=self.profile(), retry=True)
+                return set(ids) - set(got.json()["missing_ids"])
+            except ServerError as e:
+                if e.status not in (404, 405):
+                    raise
+                self._batch = False  # an older Silo: one at a time, and each title once a run
+        for i in ids:
+            if i in self._here:
+                continue
+            try:
+                self.get(f"/catalog/items/{quote(i, safe='')}?image_size=small", headers=self.profile())
+            except ServerError as e:
+                if e.status != 404:
+                    raise
+                continue
+            self._here.add(i)
+            time.sleep(ID_LOOKUP_PAUSE)
+        return self._here.intersection(ids)
 
     def backdrop_image(self, item_id, width=1920, quality=90):
         size = "medium" if width > 800 else "small"
@@ -387,14 +408,22 @@ class SiloServer(Server):
         url = urljoin(self.root + "/", link)
         if _origin(url) is None:
             raise ServerError(f"{what}: Silo gave a link CineSets won't follow ({urlparse(url).scheme}://...)", 0)
+        r = None
         if _origin(url) == _origin(self.root):  # Silo's own address, the only place the API key goes
             r = send(self.session.get, url, True, timeout=60, allow_redirects=False, verify=self.verify)[0]
             if 300 <= r.status_code < 400 and r.headers.get("Location"):
-                r = self.from_storage(urljoin(url, r.headers["Location"]))  # Silo sent CineSets on to its storage
-        else:
-            r = self.from_storage(url)
+                url, r = urljoin(url, r.headers["Location"]), None  # Silo sent CineSets on to its storage
+        # storage on another host having trouble costs a picture. It says nothing about Silo, so it has no status
+        elsewhere = _origin(url) != _origin(self.root)
+        if r is None:
+            try:
+                r = self.from_storage(url)
+            except requests.RequestException as e:
+                if not elsewhere:
+                    raise
+                raise ServerError(f"{what}: Silo's artwork storage did not answer ({type(e).__name__})") from e
         if r.status_code != 200:
-            raise ServerError(f"{what} -> {r.status_code}", r.status_code)
+            raise ServerError(f"{what} -> {r.status_code}", None if elsewhere else r.status_code)
         return r.content
 
     def from_storage(self, url, hops=3):
@@ -417,10 +446,12 @@ class SiloServer(Server):
     def list_collections(self):
         found = self.pages("/admin/collections")
         self._attached = {str(c["id"]): [str(x) for x in c.get("library_ids") or []] for c in found}
-        return {str(c["id"]): c.get("title") for c in found}
+        self._titles = {str(c["id"]): c.get("title") for c in found}
+        self._here.clear()  # a run lists the collections once, before it changes any
+        return dict(self._titles)
 
     def library_ids(self, kind):
-        folders = self.library_folders()
+        folders = self.folders()
         ids = [folders[lib["name"]] for lib in self.cfg["libraries"] if lib["type"] == kind and lib["name"] in folders]
         if not ids:
             raise RuntimeError(f"none of the {kind} libraries in config.yml are on the server")
@@ -429,24 +460,69 @@ class SiloServer(Server):
     def create_collection(self, name, coll, ids):
         home = self._home.get(coll["key"])
         libs = [home] if home else self.library_ids(coll["kind"])
+        # Silo turns down a name another collection in the library has, case aside. It is made under a passing name, so
+        # that would only come out when it gets its own, with the collection already there
+        wanted = str(coll.get("name") or name).casefold()
+        clash = next((t for c, t in self._titles.items()
+                      if str(t or "").casefold() == wanted and set(self._attached.get(c, ())) & set(libs)), None)
+        if clash:
+            raise ServerError(f"a collection named {clash!r} already exists in that library, and Silo doesn't tell names "
+                              "apart by their capitals", 409)
         body = {"title": name, "slug": f"cinesets-{coll['key']}", "library_ids": libs,
                 "description": coll.get("overview", ""), "collection_type": "manual", "visibility": "visible"}
         # never sent twice: a try that failed may still have made it
         r, took = self.timed("POST", "/admin/collections", json=body, retry=False)
         cid = str(r.json()["id"])
-        self._next[cid], self._attached[cid] = 0, libs
-        return cid, max(took, self.add_items(cid, ids))
+        self._next[cid], self._attached[cid], self._titles[cid] = 0, libs, name
+        return cid, took  # its titles go in one at a time, which can fail: the engine has the id first
 
     def wait_until_ready(self, cid, user_id):
         pass  # usable as soon as it is made
 
-    def prepare(self, cid, coll):
-        """Move a collection to its library (see narrow) when that changed, before its titles are brought up to date."""
+    def restore_placement(self, cid, libraries):
+        """Restore a previously verified library assignment."""
+        self.timed("PATCH", f"/admin/collections/{cid}", json={"library_ids": libraries}, headers={"If-Match": "*"},
+                   retry=True)
+        self._attached[cid] = list(libraries)
+
+    def placement(self, cid, coll):
+        """The current and proposed library IDs. Empty when collections span the server."""
         home = self._home.get(coll["key"])
-        if home and self._attached.get(cid) != [home]:
-            self.timed("PATCH", f"/admin/collections/{cid}", json={"library_ids": [home]}, headers={"If-Match": "*"},
-                       retry=True)
-            self._attached[cid] = [home]
+        current = list(self._attached.get(cid, ()))
+        if "kind" not in coll:  # deletion of a custom collection whose definition is no longer present
+            return current, []
+        return current, [home] if home else current or self.library_ids(coll["kind"])
+
+    def prepare(self, cid, coll):
+        """When a collection's library (see narrow) changed, add the new one beside those it is in, as it can only take
+        titles from a library it is in. settle() takes the old ones away once it holds all its new titles, so a
+        run that stops in between leaves it where it was as well, and the next run carries on."""
+        home, now = self._home.get(coll["key"]), self._attached.get(cid)
+        if not home or now == [home]:
+            return
+        if now is None:
+            now = self.attached(cid)
+        self._moving[cid] = now
+        if home not in now:
+            self.attach(cid, now + [home])
+
+    def settle(self, cid, coll, done):
+        before = self._moving.pop(cid, None)
+        if before is None:
+            return
+        if done:
+            self.attach(cid, [self._home[coll["key"]]])
+        elif set(self.attached(cid)) != set(before):  # asked, as a write that failed may still have gone through
+            self.attach(cid, before)
+
+    def attached(self, cid):
+        """The libraries a collection is in now, as Silo says."""
+        return [str(x) for x in self.get(f"/admin/collections/{cid}").get("library_ids") or []]
+
+    def attach(self, cid, libs):
+        self.timed("PATCH", f"/admin/collections/{cid}", json={"library_ids": libs}, headers={"If-Match": "*"},
+                   retry=True)
+        self._attached[cid] = libs
 
     def members(self, cid, user_id):
         rows = self.pages(f"/admin/collections/{cid}/items?limit={PAGE}")
@@ -489,7 +565,9 @@ class SiloServer(Server):
     def poster_tag(self, cid):
         try:
             return self.get(f"/admin/collections/{cid}").get("poster_thumbhash")
-        except ServerError:
+        except ServerError as e:
+            if e.status in BUSY:
+                raise
             return None
 
     def upload_poster(self, cid, raw, user_id):
@@ -505,7 +583,9 @@ class SiloServer(Server):
         """Name, description and the order titles show in (Silo has no sort name; arrange places collections)."""
         body = {"title": name, "description": coll.get("overview", ""),
                 "sort_config": SORTS.get(coll.get("order", "PremiereDate"), {})}
-        return self.timed("PATCH", f"/admin/collections/{cid}", json=body, headers={"If-Match": "*"}, retry=True)[1]
+        took = self.timed("PATCH", f"/admin/collections/{cid}", json=body, headers={"If-Match": "*"}, retry=True)[1]
+        self._titles[cid] = name
+        return took
 
     def delete_collection(self, cid):
         try:
@@ -513,16 +593,15 @@ class SiloServer(Server):
         except ServerError as e:
             if e.status != 404:  # gone already, by a try whose answer was lost on the way back
                 raise
+        self._titles.pop(cid, None)
 
     def arrange(self, owned):
-        """Put CineSets' collections in Collections page order in each library, in the places they already hold among
-        any other collections (which stay where they are). owned: collection key -> id."""
-        from .. import catalog
-        rank = {c["key"]: n for n, c in enumerate(sorted(catalog.load(self.cfg), key=lambda c: c["sort"]))}
-        ours = {cid: (rank.get(key, len(rank)), key) for key, cid in owned.items()}
+        """Put these collections in Collections page order in each library, in the places they already hold among any
+        others (which stay where they are). owned: collection key -> id, for the picked ones CineSets made."""
+        # The engine supplies the order from the catalogue it checked before the first write.
+        ours = {cid: n for n, cid in enumerate(owned.values())}
         moved = 0
-        for lib in dict.fromkeys(self.library_folders()[x["name"]] for x in self.cfg["libraries"]
-                                 if x["name"] in self.library_folders()):
+        for lib in dict.fromkeys(self.folders()[x["name"]] for x in self.cfg["libraries"] if x["name"] in self.folders()):
             r = self.call("GET", f"/admin/collections/order?library_id={quote(lib)}")
             now = [str(i) for i in r.json().get("ordered_ids") or []]
             mine = sorted((i for i in now if i in ours), key=lambda i: ours[i])
