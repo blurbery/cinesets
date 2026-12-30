@@ -111,8 +111,8 @@ API but is not endorsed or certified by TMDB.
 
 ## Docker
 
-Each release is published as `ghcr.io/blurbery/cinesets` for amd64 and arm64. The `2` tag follows every 2.x
-release, `latest` follows every release, and `2.0.0` (say) stays on that version.
+Each release is published as `ghcr.io/blurbery/cinesets` for amd64 and arm64. The `3` tag follows every 3.x
+release, `latest` follows every release, and `3.0.0` (say) stays on that version.
 
 ```bash
 mkdir cinesets && cd cinesets
@@ -164,16 +164,16 @@ Use the Docker image on these, with CineSets' folder somewhere that survives a r
   ```bash
   wget -O /boot/config/plugins/dockerMan/templates-user/my-CineSets.xml \
     https://raw.githubusercontent.com/blurbery/cinesets/main/deploy/unraid/cinesets.xml
-  docker run --rm -it -e PUID=99 -e PGID=100 -v /mnt/user/appdata/cinesets:/config ghcr.io/blurbery/cinesets:2 setup
-  docker run --rm -it -e PUID=99 -e PGID=100 -v /mnt/user/appdata/cinesets:/config ghcr.io/blurbery/cinesets:2 logos
-  docker run --rm -it -e PUID=99 -e PGID=100 -v /mnt/user/appdata/cinesets:/config ghcr.io/blurbery/cinesets:2 plan
+  docker run --rm -it -e PUID=99 -e PGID=100 -v /mnt/user/appdata/cinesets:/config ghcr.io/blurbery/cinesets:3 setup
+  docker run --rm -it -e PUID=99 -e PGID=100 -v /mnt/user/appdata/cinesets:/config ghcr.io/blurbery/cinesets:3 logos
+  docker run --rm -it -e PUID=99 -e PGID=100 -v /mnt/user/appdata/cinesets:/config ghcr.io/blurbery/cinesets:3 plan
   ```
 
   The last one is a dry run, which changes nothing. Then add the container from the CineSets template (Docker, Add Container) and turn on its autostart. Use
   `docker run` as above for other commands too, rather than the container's console, which runs as root.
 - **TrueNAS SCALE** can't install `python3-venv`, so the installer can't make its Python environment. Run the same
   `setup` and `logos` commands in its shell, with a dataset of your own in place of `/mnt/user/appdata/cinesets` and
-  the apps user (`PUID=568`, `PGID=568`). Then add a Custom App with the image `ghcr.io/blurbery/cinesets:2`, that
+  the apps user (`PUID=568`, `PGID=568`). Then add a Custom App with the image `ghcr.io/blurbery/cinesets:3`, that
   dataset mounted at `/config` and the same `PUID` and `PGID`.
 - **Synology** has no git or sudo by default. Make a Container Manager project from `docker-compose.example.yml` in
   a shared folder such as `/volume1/docker/cinesets`, with `PUID` and `PGID` set to your DSM user. Setup needs a
@@ -222,7 +222,7 @@ the extra copy can remain under its temporary name. Verify which ID is managed b
 
 ## Updating CineSets
 
-Coming from 1.x? Read [Moving from 1.x to 2](#moving-from-1x-to-2) first.
+Coming from 1.x or 2.x? Read [Moving to 3](#moving-to-3) first.
 
 ```bash
 git pull && ./install.sh
@@ -242,22 +242,28 @@ After updating, run `check`, then `plan`. If the ownership check fails,
 
 What changed is on the [Releases](https://github.com/blurbery/cinesets/releases) page.
 
-### Moving from 1.x to 2
+### Moving to 3
 
-Your settings, posters and record of collections carry over. Docker installs on the `:1` tag stay on 1.x until you
-change it.
+Your settings, posters and record of collections carry over from 1.x and 2.x. Docker installs on the `:1` or `:2` tag
+stay on 1.x or 2.x until you change it. `latest` moves to 3 at its next pull.
+
+CineSets 3 checks which server your collections belong to, and older installs haven't recorded that yet. If yours has
+made collections, `apply` and scheduled runs change nothing until you confirm the server once, in step 4.
 
 1. Keep a copy of `config.yml`, `custom-collections.yml` (if you have one) and the `data/` folder. On Docker they're all
    in `./config`.
-2. If `config.yml` has a `schedule`, check that each job has `only`, `group` or both, or `all: true` for every picked
-   collection, like `{every_hours: 168, all: true}`. A job with only `every_hours` stops the 2.x scheduler. The default
-   schedule needs no change.
-3. Update. With git, `git pull && ./install.sh`. On Docker, change `ghcr.io/blurbery/cinesets:1` to
-   `ghcr.io/blurbery/cinesets:2` on every service in `docker-compose.yml`, `cinesets-web` included, then
-   `docker compose pull`. On Unraid, edit the container and change the tag in Repository.
-4. Run `check`, then `plan`. [Confirm the existing server](#confirming-an-existing-server) if prompted,
-   then repeat both checks and read what would change.
-5. On Docker, start it again with `docker compose up -d`.
+2. Coming from 1.x, if `config.yml` has a `schedule`, check that each job has `only`, `group` or both, or `all: true`
+   for every picked collection, like `{every_hours: 168, all: true}`. A job with only `every_hours` stops the
+   scheduler. The default schedule needs no change.
+3. Update. With git, `git pull && ./install.sh`. On Docker, change the image to `ghcr.io/blurbery/cinesets:3` on every
+   service in `docker-compose.yml`, `cinesets-web` included, then `docker compose pull`. On Unraid, edit the container
+   and change the tag in Repository.
+4. Run `plan`. If it asks, [confirm the existing server](#confirming-an-existing-server) with the command it prints. On
+   Docker, run each command as `docker compose run --rm cinesets <command>`, like
+   `docker compose run --rm cinesets adopt --only m-rocky`. On Unraid, use the `docker run` form
+   [above](#unraid-truenas-scale-and-synology).
+5. Run `check`, then `plan` again, and read what would change.
+6. On Docker, start it again with `docker compose up -d`.
 
 > [!IMPORTANT]
 > Keep the `data/` folder (Docker: `./config/data`). It's how CineSets knows which collections are its own. If
@@ -270,7 +276,7 @@ change it.
 
 - **A `docker-compose.yml` you copied before the published image** still builds from the folder, and `git pull`
   doesn't change it. To use the published image, replace its `build: .` and `image: cinesets:local` lines with
-  `image: ghcr.io/blurbery/cinesets:2` (and drop `pull_policy: never` from `cinesets-web`), then
+  `image: ghcr.io/blurbery/cinesets:3` (and drop `pull_policy: never` from `cinesets-web`), then
   `docker compose pull && docker compose up -d`. You can also drop `container_name`.
 - **Jobs with only `every_hours`** now need an explicit scope in `config.yml`. To update every picked collection,
   use `{every_hours: 168, all: true}` with your preferred interval. To limit a job, use `group`, `only` or both
@@ -302,7 +308,7 @@ On Docker, in the folder with `docker-compose.yml`:
 
 1. `docker compose down` stops the schedule (and the dashboard, if you run it).
 2. `docker compose run --rm cinesets remove --all` deletes the collections CineSets made.
-3. `docker image rm ghcr.io/blurbery/cinesets:2` removes the image (`cinesets:local` if you built it).
+3. `docker image rm ghcr.io/blurbery/cinesets:3` removes the image (`cinesets:local` if you built it).
 4. Delete the folder, `config/` included.
 
 You can also delete the API key you made for CineSets on your server (Emby and Jellyfin: Dashboard > API Keys;
