@@ -1,5 +1,12 @@
 # Changelog
 
+## [3.0.1](https://github.com/blurbery/cinesets/compare/v3.0.0...v3.0.1) (2026-12-30)
+
+
+### Documentation
+
+* add the 3.0 upgrade steps to the changelog ([#63](https://github.com/blurbery/cinesets/issues/63)) ([371f532](https://github.com/blurbery/cinesets/commit/371f532419854ad0b29c90e695b115e21de83c38))
+
 ## [3.0.0](https://github.com/blurbery/cinesets/compare/v2.0.0...v3.0.0) (2026-12-30)
 
 ### Before upgrading to 3.0
